@@ -1,6 +1,10 @@
 import express from "express";
 import cors from "cors";
 import dotenv from "dotenv";
+import {
+  getDailyHistory,
+  readHistoryQuery,
+} from "./api/_historySources.js";
 
 dotenv.config();
 
@@ -9,15 +13,20 @@ const PORT = 3001;
 
 app.use(cors());
 
+// La clé est facultative en local : sans clé, CoinGecko répond quand même
+// (avec une limite de demandes plus basse).
+function getApiKey() {
+  return (
+    process.env.COINGECKO_API_KEY ||
+    process.env.VITE_COINGECKO_API_KEY ||
+    ""
+  );
+}
+
 // Même adresse que sur Vercel : /api/coingecko
 app.get(["/api/coingecko", "/api/coingecko/markets"], async (req, res) => {
   try {
-    // La clé est facultative en local : sans clé, CoinGecko répond quand même
-    // (avec une limite de demandes plus basse).
-    const apiKey =
-      process.env.COINGECKO_API_KEY ||
-      process.env.VITE_COINGECKO_API_KEY ||
-      "";
+    const apiKey = getApiKey();
 
     const { ids, vs_currency = "usd" } = req.query;
 
@@ -64,6 +73,40 @@ app.get(["/api/coingecko", "/api/coingecko/markets"], async (req, res) => {
 
     res.status(500).json({
       error: "Erreur interne du proxy CoinGecko",
+    });
+  }
+});
+
+// Même adresse que sur Vercel : /api/history?id=...&symbol=...&network=...&contract=...
+// Historique des prix (un prix par jour) pour le calcul des paliers.
+// Les sources (CoinGecko, puis Binance, puis GeckoTerminal) sont dans
+// api/_historySources.js, partagé avec la version Vercel.
+app.get("/api/history", async (req, res) => {
+  try {
+    const query = readHistoryQuery(req.query);
+
+    if (!query.id && !query.symbol && !query.contract) {
+      return res.status(400).json({
+        error: "Il faut au moins id, symbol ou contract",
+      });
+    }
+
+    const history = await getDailyHistory(query, {
+      coinGeckoApiKey: getApiKey(),
+    });
+
+    res.status(200).json({
+      id: query.id,
+      days: query.days,
+      source: history.source,
+      prices: history.prices,
+      tried: history.tried || [],
+    });
+  } catch (error) {
+    console.error("Erreur proxy historique:", error);
+
+    res.status(500).json({
+      error: "Erreur interne du proxy historique",
     });
   }
 });

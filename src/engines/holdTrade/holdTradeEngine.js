@@ -1,3 +1,5 @@
+import { computeLevels } from "./levelsEngine.js";
+
 export function runHoldTradeEngine(input) {
   if (!input || typeof input !== "object") {
     return createInvalidResult(
@@ -74,6 +76,17 @@ export function runHoldTradeEngine(input) {
     };
   }
 
+  const market = normalizeObject(
+    input.market
+  );
+
+  // Paliers calculés automatiquement à partir de l'historique des prix
+  const autoLevels = computeLevels({
+    history: market.history,
+    currentPrice: position.currentPrice,
+    mode: position.mode,
+  });
+
   return {
     status: "ready",
 
@@ -83,7 +96,9 @@ export function runHoldTradeEngine(input) {
 
     risk: null,
 
-    levels: createEmptyLevels(),
+    levels: toEngineLevels(autoLevels),
+
+    autoLevels,
 
     actions: [],
 
@@ -99,9 +114,7 @@ export function runHoldTradeEngine(input) {
     normalizedInput: {
       position,
 
-      market: normalizeObject(
-        input.market
-      ),
+      market,
 
       intelligence: normalizeObject(
         input.intelligence
@@ -260,6 +273,20 @@ function createEmptyLevels() {
     support2: null,
     resistance1: null,
     resistance2: null,
+  };
+}
+
+// Range les paliers automatiques dans l'ancien format support / résistance
+function toEngineLevels(autoLevels) {
+  if (!autoLevels || autoLevels.status !== "ok") {
+    return createEmptyLevels();
+  }
+
+  return {
+    support1: autoLevels.buyLevels[0]?.price ?? null,
+    support2: autoLevels.buyLevels[1]?.price ?? null,
+    resistance1: autoLevels.sellLevels[0]?.price ?? null,
+    resistance2: autoLevels.sellLevels[1]?.price ?? null,
   };
 }
 

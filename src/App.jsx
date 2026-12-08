@@ -7,6 +7,11 @@ import {
   realizedGain,
 } from "./engines/portfolioMath.js";
 import { computeAllocation } from "./engines/allocation.js";
+import {
+  computeLevels,
+  computeProvisionalLevels,
+} from "./engines/holdTrade/levelsEngine.js";
+import { buildPriceConsensus } from "./engines/holdTrade/priceConsensus.js";
 
 const TEST_MODE_ENABLED = true;
 
@@ -153,8 +158,10 @@ export default function App() {
         ? JSON.parse(savedValue)
         : [];
 
+      // Les anciennes alertes (paliers saisis à la main) sont abandonnées :
+      // on ne garde que les alertes du moteur automatique.
       return Array.isArray(parsed)
-        ? parsed
+        ? parsed.filter((alert) => alert?.type === "auto")
         : [];
     } catch (error) {
       console.error(
@@ -167,6 +174,17 @@ export default function App() {
   });
 
   const [showAlerts, setShowAlerts] = useState(false);
+
+  // Dernier prix sûr de chaque crypto (vérification multi-sources)
+  const priceGuardRef = useRef({});
+
+  // CoinGecko gratuit = 10 000 demandes par mois : on ne l'interroge
+  // que toutes les 5 minutes et on garde sa réponse en mémoire.
+  const coinGeckoCacheRef = useRef({ ids: "", fetchedAt: 0, data: [] });
+
+  // Cryptos pour lesquelles Binance a un symbole identique mais un prix
+  // très différent (sans doute une autre crypto) : Binance est ignoré.
+  const binanceBlockedRef = useRef({});
 
     const strategyAlertLifecycle = useRef(null);
 
@@ -321,249 +339,737 @@ export default function App() {
     }
   }, [activeAlerts.length]);
 
+  // ============================================================
+  // PALIERS AUTOMATIQUES
+  // 1) On récupère l'historique des prix (90 jours) de chaque crypto,
+  //    une fois au démarrage puis toutes les heures.
+  // 2) Le moteur (levelsEngine.js) calcule les paliers du jour et les
+  //    zones de liquidité.
+  // 3) Une alerte est créée quand le prix atteint un palier ou
+  //    s'approche d'une zone de liquidité.
+  // ============================================================
+  const [priceHistoryById, setPriceHistoryById] = useState({});
+  const [historyUpdatedAt, setHistoryUpdatedAt] = useState(null);
+
+  // Recalages du jour : quand le prix casse le dernier palier, les
+  // paliers sont recalculés autour du nouveau prix.
+  const [levelRecalibrations, setLevelRecalibrations] = useState(() => {
+    try {
+      const raw = localStorage.getItem("portfolio-level-recalibrations");
+      const parsed = raw ? JSON.parse(raw) : {};
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? parsed
+        : {};
+    } catch (error) {
+      return {};
+    }
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        "portfolio-level-recalibrations",
+        JSON.stringify(levelRecalibrations)
+      );
+    } catch (error) {
+      console.error("Erreur sauvegarde recalages :", error);
+    }
+  }, [levelRecalibrations]);
+
+  // Ce qu'il faut pour chercher l'historique de chaque crypto
+  // (identifiant, symbole, réseau et adresse du jeton).
+  const historyRequestsKey = JSON.stringify(
+    [
+      ...new Map(
+        assets
+          .filter((asset) => asset.id)
+          .map((asset) => [
+            asset.id,
+            {
+              id: asset.id,
+              symbol: asset.symbol || "",
+              network: asset.network || "",
+              contract: asset.contractAddress || "",
+            },
+          ])
+      ).values(),
+    ].sort((a, b) => a.id.localeCompare(b.id))
+  );
+
+  // On attend le premier relevé de prix (il apporte les symboles).
+  const pricesReady =
+    assets.length > 0 &&
+    assets.every((asset) => asset.priceStatus);
+
+  const assetsRef = useRef(assets);
+  assetsRef.current = assets;
+
+  useEffect(() => {
+    if (!pricesReady) {
+      return;
+    }
+
+    const requests = JSON.parse(historyRequestsKey);
+
+    if (requests.length === 0) {
+      return;
+    }
+
+    let isCancelled = false;
+
+    async function fetchHistory(request, exclude = "") {
+      // Jusqu'à 5 ans et demi d'historique (selon la source) : il faut
+      // voir loin pour trouver les niveaux majeurs du marché.
+      const params = new URLSearchParams({ days: "2000" });
+      if (request.id) params.set("id", request.id);
+      if (request.symbol) params.set("symbol", request.symbol);
+      if (request.network) params.set("network", request.network);
+      if (request.contract) params.set("contract", request.contract);
+      if (exclude) params.set("exclude", exclude);
+
+      const response = await fetch(`/api/history?${params}`);
+
+      if (!response.ok) {
+        console.warn(
+          `Historique indisponible pour ${request.id} (${response.status})`
+        );
+        return null;
+      }
+
+      return response.json();
+    }
+
+    // 4e source : l'historique "maison", enregistré chaque jour par
+    // l'appli dans Supabase (utilisé à partir de 20 jours).
+    async function loadOwnSnapshots(cryptoId, livePrice) {
+      try {
+        const { data, error } = await supabase
+          .from("price_snapshots")
+          .select("day, price")
+          .eq("crypto", cryptoId)
+          .order("day", { ascending: true });
+
+        if (error || !Array.isArray(data) || data.length < 21) {
+          return null;
+        }
+
+        const prices = data
+          .map((row) => [Date.parse(row.day), Number(row.price)])
+          .filter(
+            ([time, price]) => Number.isFinite(time) && price > 0
+          );
+
+        if (livePrice > 0) {
+          prices.push([Date.now(), livePrice]);
+        }
+
+        return prices.length >= 21
+          ? { source: "Historique maison", prices }
+          : null;
+      } catch (error) {
+        return null;
+      }
+    }
+
+    // Cryptos restées sans historique : on réessaie au bout de 2 min,
+    // puis toutes les 15 min (un refus passager de CoinGecko ne doit
+    // pas laisser une carte en "Provisoire" pendant 12 heures).
+    let retryTimer = null;
+    let retryRound = 0;
+
+    async function loadPriceHistories(onlyIds = null) {
+      const list = onlyIds
+        ? requests.filter((request) => onlyIds.includes(request.id))
+        : requests;
+      const failedIds = [];
+
+      if (!onlyIds) {
+        retryRound = 0;
+        clearTimeout(retryTimer);
+      }
+
+      for (const request of list) {
+        if (isCancelled) {
+          return;
+        }
+
+        try {
+          let data = await fetchHistory(request);
+
+          // Contrôle : un historique Binance (trouvé par le symbole) doit
+          // ressembler au prix actuel, sinon c'est une autre crypto.
+          const livePrice = Number(
+            assetsRef.current.find((asset) => asset.id === request.id)
+              ?.currentPrice
+          );
+          const lastPoint = Number(
+            data?.prices?.[data.prices.length - 1]?.[1]
+          );
+
+          if (
+            data?.source === "Binance" &&
+            livePrice > 0 &&
+            lastPoint > 0 &&
+            Math.abs(lastPoint - livePrice) / livePrice > 0.5
+          ) {
+            console.warn(
+              `Historique Binance écarté pour ${request.id} : autre crypto avec le même symbole.`
+            );
+            data = await fetchHistory(request, "binance");
+          }
+
+          let entry;
+
+          if (Array.isArray(data?.prices) && data.prices.length > 0) {
+            entry = { source: data.source, prices: data.prices };
+          } else {
+            // Pour comprendre : quelles sources ont été essayées, et pourquoi
+            // elles n'ont rien donné.
+            console.warn(
+              `Historique introuvable pour ${request.id} (symbole ${request.symbol || "?"}) :`,
+              data?.tried || "aucune réponse"
+            );
+            entry = (await loadOwnSnapshots(request.id, livePrice)) || {
+              source: null,
+              prices: [],
+              provisional: true,
+            };
+          }
+
+          if (entry.provisional) {
+            failedIds.push(request.id);
+          }
+
+          if (!isCancelled) {
+            setPriceHistoryById((previous) => ({
+              ...previous,
+              [request.id]: entry,
+            }));
+          }
+        } catch (error) {
+          failedIds.push(request.id);
+          console.warn(
+            `Historique inaccessible pour ${request.id} :`,
+            error
+          );
+        }
+
+        // Petite pause entre deux cryptos pour respecter les limites
+        // des services gratuits.
+        await new Promise((resolve) =>
+          setTimeout(resolve, 3000)
+        );
+      }
+
+      if (!isCancelled) {
+        setHistoryUpdatedAt(new Date());
+
+        if (failedIds.length > 0) {
+          const delay =
+            retryRound === 0 ? 2 * 60 * 1000 : 15 * 60 * 1000;
+          retryRound += 1;
+          clearTimeout(retryTimer);
+          retryTimer = setTimeout(
+            () => loadPriceHistories(failedIds),
+            delay
+          );
+        }
+      }
+    }
+
+    loadPriceHistories();
+
+    // L'historique ne sert qu'à placer les paliers du jour :
+    // 2 fois par jour suffit (et économise les demandes gratuites).
+    const interval = setInterval(
+      () => loadPriceHistories(),
+      12 * 60 * 60 * 1000
+    );
+
+    return () => {
+      isCancelled = true;
+      clearInterval(interval);
+      clearTimeout(retryTimer);
+    };
+  }, [historyRequestsKey, pricesReady]);
+
+  // L'appli enregistre une fois par jour le prix de chaque crypto
+  // (son propre historique, utile quand aucune source n'en a).
+  const snapshotDoneRef = useRef({});
+
+  useEffect(() => {
+    const todayKey = new Date().toISOString().slice(0, 10);
+
+    assets.forEach((asset) => {
+      const price = Number(asset.currentPrice);
+
+      if (!asset.id || !asset.priceReliable || !(price > 0)) {
+        return;
+      }
+
+      const key = `${asset.id}:${todayKey}`;
+
+      if (snapshotDoneRef.current[key]) {
+        return;
+      }
+
+      snapshotDoneRef.current[key] = true;
+
+      supabase
+        .from("price_snapshots")
+        .upsert(
+          { crypto: asset.id, day: todayKey, price },
+          { onConflict: "crypto,day", ignoreDuplicates: true }
+        )
+        .then(({ error } = {}) => {
+          if (error) {
+            console.warn(
+              "Historique maison non enregistré (table price_snapshots absente ?) :",
+              error.message || error
+            );
+          }
+        });
+    });
+  }, [assets]);
+
+  const autoLevelsByAsset = useMemo(() => {
+    const result = {};
+
+    assets.forEach((asset) => {
+      const strategyKey = String(asset.dbId);
+      const entry = priceHistoryById[asset.id];
+      const mode =
+        strategyModes[strategyKey] === "trade" ? "trade" : "hold";
+
+      // Historique pas encore chargé
+      if (!entry) {
+        result[strategyKey] = null;
+        return;
+      }
+
+      // Aucune source ne connaît cette crypto : paliers provisoires
+      if (
+        entry.provisional ||
+        !Array.isArray(entry.prices) ||
+        entry.prices.length < 2
+      ) {
+        result[strategyKey] = {
+          ...computeProvisionalLevels({
+            currentPrice: asset.currentPrice,
+            change24hPercent: asset.priceChange24h,
+            mode,
+          }),
+          recalCount: 0,
+          calm: false,
+          historySource: null,
+        };
+        return;
+      }
+
+      const prices = entry.prices;
+
+      // Le dernier point de l'historique est le prix "en direct" :
+      // on le retire, et on place les paliers autour du prix
+      // d'ouverture du jour. Ainsi les paliers restent fixes dans
+      // la journée et le prix peut les atteindre.
+      const pastDays = prices.slice(0, -1);
+      const referencePrice = Number(
+        pastDays[pastDays.length - 1]?.[1]
+      );
+
+      const todayKey = new Date().toISOString().slice(0, 10);
+      const recalibration = levelRecalibrations[strategyKey];
+      const activeRecalibration =
+        recalibration && recalibration.day === todayKey
+          ? recalibration
+          : null;
+      const recalCount = activeRecalibration?.count || 0;
+
+      const levels = computeLevels({
+        history: pastDays,
+        currentPrice: asset.currentPrice,
+        referencePrice: activeRecalibration
+          ? activeRecalibration.referencePrice
+          : referencePrice,
+        mode:
+          strategyModes[strategyKey] === "trade"
+            ? "trade"
+            : "hold",
+        // Prix validé par la vérification multi-sources (2 sources
+        // d'accord, ou gros saut confirmé) : accepté même s'il est
+        // très loin des prix d'hier (vrai krach / vraie envolée).
+        trustedPrice: Boolean(asset.priceTrusted),
+        // Plus de 2 recalages dans la journée = marché extrême,
+        // sauf si le marché s'est stabilisé depuis (retour au calme)
+        stormMode:
+          recalCount >= 2 && !activeRecalibration?.calm,
+        ignoreTodayMove: Boolean(activeRecalibration?.calm),
+      });
+
+      result[strategyKey] = {
+        ...levels,
+        recalCount,
+        calm: Boolean(activeRecalibration?.calm),
+        historySource: entry.source,
+      };
+    });
+
+    return result;
+  }, [assets, priceHistoryById, strategyModes, levelRecalibrations]);
+
+  // Recalage : le prix a cassé le dernier palier (meilleur rachat ou
+  // 3e vente) => on refait l'analyse autour du nouveau prix.
+  // Au maximum un recalage toutes les 15 minutes par crypto.
   useEffect(() => {
     if (assets.length === 0) {
       return;
     }
 
-    const validAlertKeys = new Set();
+    const todayKey = new Date().toISOString().slice(0, 10);
+    const now = Date.now();
+    const updates = {};
+    const newAlerts = [];
 
     assets.forEach((asset) => {
       const strategyKey = String(asset.dbId);
-
-      if (strategyModes[strategyKey] !== "hold") {
-        return;
-      }
-
-      const currentPrice = Number(
-        asset.currentPrice
-      );
+      const auto = autoLevelsByAsset[strategyKey];
 
       if (
-        !Number.isFinite(currentPrice) ||
-        currentPrice <= 0
+        !auto ||
+        auto.status !== "ok" ||
+        auto.provisional ||
+        !asset.priceReliable
       ) {
         return;
       }
 
-      const savedLevels =
-        strategyLevels[strategyKey] || {};
+      const price = Number(asset.currentPrice);
+      const good = auto.buyLevels[1];
+      const best = auto.buyLevels[2];
+      const second = auto.sellLevels[1];
+      const third = auto.sellLevels[2];
 
-      const holdLevels = [
-        {
-          id: "best",
-          label: "Meilleur niveau",
-          value: savedLevels.best,
-        },
-        {
-          id: "good",
-          label: "Bon niveau",
-          value: savedLevels.good,
-        },
-        {
-          id: "average",
-          label: "Niveau moyen",
-          value: savedLevels.average,
-        },
-      ];
+      if (!good || !best || !second || !third) {
+        return;
+      }
 
-      holdLevels.forEach((level) => {
-        const targetPrice = Number(
-          String(level.value ?? "")
-            .trim()
-            .replace(",", ".")
-        );
+      // "Casser" = aller au-delà du dernier palier d'une demi-marche
+      const brokeDown =
+        price < best.price - (good.price - best.price) / 2;
+      const brokeUp =
+        price > third.price + (third.price - second.price) / 2;
 
-        if (
-          !Number.isFinite(targetPrice) ||
-          targetPrice <= 0
-        ) {
+      const previous = levelRecalibrations[strategyKey];
+      const active =
+        previous && previous.day === todayKey ? previous : null;
+
+      const tokenName = asset.name || asset.symbol || asset.id;
+      const tokenSymbol = asset.symbol || asset.id;
+      const roundedPrice = Number(price.toPrecision(6));
+
+      // --- 1) Gros mouvement : recalage ---
+      if (brokeDown || brokeUp) {
+        if (active && now - active.lastAt < 15 * 60 * 1000) {
           return;
         }
 
-        const alertKey =
-          `${strategyKey}:hold:${level.id}:${targetPrice}`;
+        const count = (active?.count || 0) + 1;
 
-        validAlertKeys.add(alertKey);
+        updates[strategyKey] = {
+          day: todayKey,
+          referencePrice: price,
+          count,
+          lastAt: now,
+          watchSince: now,
+          low: price,
+          high: price,
+          calm: false,
+        };
 
-        const isReached =
-          currentPrice <= targetPrice;
+        newAlerts.push({
+          id: `${strategyKey}:auto:${todayKey}-r${count}:recalage:zone`,
+          strategyKey,
+          type: "auto",
+          direction: "recalage",
+          level: "zone",
+          token: tokenName,
+          symbol: tokenSymbol,
+          title: "Alerte automatique",
+          message: `${
+            brokeDown ? "Forte baisse" : "Forte hausse"
+          } : paliers recalculés${
+            count >= 2 ? " · ⚠ marché extrême" : ""
+          }`,
+          targetPrice: auto.referencePrice,
+          currentPrice: roundedPrice,
+          createdAt: new Date().toISOString(),
+        });
 
-        const wasReached =
-          Boolean(
-            strategyAlertLifecycle.current[
-              alertKey
-            ]?.isReached
-          );
+        return;
+      }
 
-        const isAcknowledged =
-          Boolean(
-            acknowledgedAlerts.current[
-              alertKey
-            ]
-          );
+      if (!active || active.calm) {
+        return;
+      }
 
-        if (
-          isReached &&
-          !wasReached &&
-          !isAcknowledged
-        ) {
-          addActiveAlert({
-            id: alertKey,
+      // --- 2) Après un recalage : le marché se calme-t-il ? ---
+      // On suit le plus bas et le plus haut depuis le début de la
+      // surveillance. Si en 3 heures le prix est resté dans une petite
+      // fourchette (2 fois sa nervosité habituelle), on resserre.
+      const low = Math.min(active.low ?? price, price);
+      const high = Math.max(active.high ?? price, price);
+      const watchSince = active.watchSince ?? active.lastAt;
+      const usualVolatility =
+        Number(auto.usualVolatilityPercent) / 100 || 0.02;
+      const isStable =
+        (high - low) / active.referencePrice <= 2 * usualVolatility;
+
+      if (now - watchSince >= 3 * 60 * 60 * 1000) {
+        if (isStable) {
+          updates[strategyKey] = {
+            ...active,
+            referencePrice: price,
+            lastAt: now,
+            watchSince: now,
+            low: price,
+            high: price,
+            calm: true,
+          };
+
+          newAlerts.push({
+            id: `${strategyKey}:auto:${todayKey}-r${active.count}c:calme:zone`,
             strategyKey,
-            type: "hold",
-            token:
-              asset.name ||
-              asset.symbol ||
-              asset.id,
-            symbol:
-              asset.symbol ||
-              asset.id,
-            title: "Alerte Conserver",
-            message: `${level.label} atteint`,
-            targetPrice,
-            currentPrice,
+            type: "auto",
+            direction: "calme",
+            level: "zone",
+            token: tokenName,
+            symbol: tokenSymbol,
+            title: "Alerte automatique",
+            message: "Marché stabilisé : paliers resserrés",
+            targetPrice: Number(price.toPrecision(6)),
+            currentPrice: roundedPrice,
             createdAt: new Date().toISOString(),
           });
+        } else {
+          // Pas encore calme : nouvelle période de 3 heures
+          updates[strategyKey] = {
+            ...active,
+            watchSince: now,
+            low: price,
+            high: price,
+          };
         }
 
-        if (!isReached && isAcknowledged) {
-          delete acknowledgedAlerts.current[
-            alertKey
-          ];
+        return;
+      }
 
-          saveAcknowledgedAlerts();
-        }
-
-        strategyAlertLifecycle.current[
-          alertKey
-        ] = {
-          isReached,
-          updatedAt: new Date().toISOString(),
-        };
-      });
+      if (low !== active.low || high !== active.high) {
+        updates[strategyKey] = { ...active, low, high };
+      }
     });
 
-    saveAlertLifecycle();
-  }, [assets, strategyModes, strategyLevels]);
+    if (Object.keys(updates).length > 0) {
+      setLevelRecalibrations((previous) => ({
+        ...previous,
+        ...updates,
+      }));
+
+      setActiveAlerts((previousAlerts) => [
+        ...newAlerts.filter(
+          (alert) =>
+            !previousAlerts.some(
+              (existing) => existing.id === alert.id
+            )
+        ),
+        ...previousAlerts,
+      ]);
+    }
+  }, [assets, autoLevelsByAsset, levelRecalibrations]);
 
   useEffect(() => {
     if (assets.length === 0) {
       return;
     }
 
-    const validAlertKeys = new Set();
+    const dayKey = new Date().toISOString().slice(0, 10);
+
+    const levelRank = {
+      moyen: 1,
+      premier: 1,
+      zone: 1,
+      bon: 2,
+      deuxième: 2,
+      meilleur: 3,
+      troisième: 3,
+    };
+
+    // Oublie les alertes "lues" des jours précédents
+    let acknowledgedChanged = false;
+    Object.keys(acknowledgedAlerts.current).forEach((key) => {
+      if (
+        key.includes(":auto:") &&
+        !key.includes(`:auto:${dayKey}`)
+      ) {
+        delete acknowledgedAlerts.current[key];
+        acknowledgedChanged = true;
+      }
+    });
+    if (acknowledgedChanged) {
+      saveAcknowledgedAlerts();
+    }
 
     assets.forEach((asset) => {
       const strategyKey = String(asset.dbId);
+      const auto = autoLevelsByAsset[strategyKey];
 
-      if (strategyModes[strategyKey] !== "trade") {
-        return;
-      }
-
-      const currentPrice = Number(
-        asset.currentPrice
-      );
-
+      // Pas de calcul, prix suspect ou prix non vérifié : aucune alerte
       if (
-        !Number.isFinite(currentPrice) ||
-        currentPrice <= 0
+        !auto ||
+        auto.status !== "ok" ||
+        !asset.priceReliable
       ) {
         return;
       }
 
-      const savedLevels =
-        traderLevels[strategyKey] || [];
+      // Une "phase" = la journée, ou la période depuis le dernier recalage
+      const phaseKey = auto.recalCount
+        ? `${dayKey}-r${auto.recalCount}${auto.calm ? "c" : ""}`
+        : dayKey;
 
-      savedLevels.forEach((level, index) => {
-        const targetPrice = Number(
-          String(level?.price ?? "")
-            .trim()
-            .replace(",", ".")
+      const sourceNote =
+        (asset.priceStatus === "source unique"
+          ? " · 1 seule source"
+          : "") +
+        (auto.provisional ? " · paliers provisoires" : "");
+
+      const currentPrice = Number(asset.currentPrice);
+      const signals = [];
+
+      const deepestBuy = [...auto.buyLevels]
+        .reverse()
+        .find((level) => level.reached);
+
+      if (deepestBuy) {
+        signals.push({
+          direction: "buy",
+          label: deepestBuy.label,
+          targetPrice: deepestBuy.price,
+          message: `Rachat : palier ${deepestBuy.label} atteint${sourceNote}`,
+        });
+      }
+
+      const highestSell = [...auto.sellLevels]
+        .reverse()
+        .find((level) => level.reached);
+
+      if (highestSell) {
+        signals.push({
+          direction: "sell",
+          label: highestSell.label,
+          targetPrice: highestSell.price,
+          message: `Vente : ${highestSell.label} palier atteint${sourceNote}`,
+        });
+      }
+
+      // Le plus bas / plus haut de 12 mois casse : événement important
+      if (
+        auto.yearLow &&
+        !auto.provisional &&
+        currentPrice < auto.yearLow.price
+      ) {
+        signals.push({
+          direction: "annuel-bas",
+          label: "zone",
+          targetPrice: auto.yearLow.price,
+          message: `Plus bas de 12 mois cassé${sourceNote}`,
+        });
+      }
+
+      if (
+        auto.yearHigh &&
+        !auto.provisional &&
+        currentPrice > auto.yearHigh.price
+      ) {
+        signals.push({
+          direction: "annuel-haut",
+          label: "zone",
+          targetPrice: auto.yearHigh.price,
+          message: `Plus haut de 12 mois cassé${sourceNote}`,
+        });
+      }
+
+      signals.forEach((signal) => {
+        const prefix = `${strategyKey}:auto:${phaseKey}:${signal.direction}:`;
+        const alertId = `${prefix}${signal.label}`;
+        const rank = levelRank[signal.label] || 1;
+
+        // Déjà lue aujourd'hui (à ce niveau ou plus loin) : on ne
+        // la remontre pas.
+        const alreadyAcknowledged = Object.keys(
+          acknowledgedAlerts.current
+        ).some(
+          (key) =>
+            key.startsWith(prefix) &&
+            (levelRank[key.slice(prefix.length)] || 1) >= rank
         );
 
-        const percent = Number(
-          String(level?.percent ?? "")
-            .trim()
-            .replace(",", ".")
-        );
-
-        if (
-          !Number.isFinite(targetPrice) ||
-          targetPrice <= 0 ||
-          !Number.isFinite(percent) ||
-          percent <= 0 ||
-          percent > 100
-        ) {
+        if (alreadyAcknowledged) {
           return;
         }
 
-        const alertKey =
-          `${strategyKey}:trade:${index}:${targetPrice}:${percent}`;
-
-        validAlertKeys.add(alertKey);
-
-        const isReached =
-          currentPrice >= targetPrice;
-
-        const wasReached =
-          Boolean(
-            strategyAlertLifecycle.current[
-              alertKey
-            ]?.isReached
+        setActiveAlerts((previousAlerts) => {
+          const sameDirection = previousAlerts.filter(
+            (alert) =>
+              alert.type === "auto" &&
+              alert.strategyKey === strategyKey &&
+              alert.direction === signal.direction &&
+              String(alert.id).includes(`:auto:${phaseKey}:`)
           );
 
-        const isAcknowledged =
-          Boolean(
-            acknowledgedAlerts.current[
-              alertKey
-            ]
+          // Une seule alerte par crypto et par sens : on garde la
+          // plus avancée de la journée.
+          if (
+            sameDirection.some(
+              (alert) =>
+                (levelRank[alert.level] || 1) >= rank
+            )
+          ) {
+            return previousAlerts;
+          }
+
+          const others = previousAlerts.filter(
+            (alert) =>
+              !(
+                alert.type === "auto" &&
+                alert.strategyKey === strategyKey &&
+                alert.direction === signal.direction
+              )
           );
 
-        if (
-          isReached &&
-          !wasReached &&
-          !isAcknowledged
-        ) {
-          addActiveAlert({
-            id: alertKey,
-            strategyKey,
-            type: "trade",
-            token:
-              asset.name ||
-              asset.symbol ||
-              asset.id,
-            symbol:
-              asset.symbol ||
-              asset.id,
-            title: "Alerte Trader",
-            message:
-              `Niveau de sortie ${index + 1} atteint — ${percent}% prévu`,
-            targetPrice,
-            currentPrice,
-            createdAt: new Date().toISOString(),
-          });
-        }
-
-        if (!isReached && isAcknowledged) {
-          delete acknowledgedAlerts.current[
-            alertKey
+          return [
+            {
+              id: alertId,
+              strategyKey,
+              type: "auto",
+              direction: signal.direction,
+              level: signal.label,
+              token:
+                asset.name ||
+                asset.symbol ||
+                asset.id,
+              symbol: asset.symbol || asset.id,
+              title: "Alerte automatique",
+              message: signal.message,
+              targetPrice: signal.targetPrice,
+              currentPrice: Number(currentPrice.toPrecision(6)),
+              createdAt: new Date().toISOString(),
+            },
+            ...others,
           ];
-
-          saveAcknowledgedAlerts();
-        }
-
-        strategyAlertLifecycle.current[
-          alertKey
-        ] = {
-          isReached,
-          updatedAt: new Date().toISOString(),
-        };
+        });
       });
     });
-
-    saveAlertLifecycle();
-  }, [assets, strategyModes, traderLevels]);
+  }, [assets, autoLevelsByAsset]);
 
   function openStrategyLevelsEditor(asset) {
     const strategyKey = String(asset.dbId);
@@ -943,13 +1449,8 @@ export default function App() {
       [strategyKey]: nextMode,
     }));
 
-    if (nextMode === "hold") {
-      openStrategyLevelsEditor(asset);
-    }
-
-    if (nextMode === "trade") {
-      openTraderLevelsEditor(asset);
-    }
+    // Les paliers sont maintenant calculés automatiquement :
+    // plus de fenêtre de saisie à ouvrir.
   }
 
   const [investedCapitalUSD, setInvestedCapitalUSD] =
@@ -1205,6 +1706,11 @@ export default function App() {
 
             currentPrice: existingAsset?.currentPrice || 0,
             priceChange24h: existingAsset?.priceChange24h || 0,
+            priceStatus: existingAsset?.priceStatus || null,
+            priceReliable: Boolean(existingAsset?.priceReliable),
+            priceTrusted: Boolean(existingAsset?.priceTrusted),
+            priceSources: existingAsset?.priceSources || [],
+            pendingPrice: existingAsset?.pendingPrice ?? null,
           };
         })
     );
@@ -1751,24 +2257,41 @@ export default function App() {
         }
 
      let data = [];
+     let coinGeckoFresh = false;
 
 try {
-  const coinGeckoApiKey =
-    import.meta.env.VITE_COINGECKO_API_KEY;
+  const cache = coinGeckoCacheRef.current;
+  const cacheIsRecent =
+    cache.ids === uniqueIds &&
+    Date.now() - cache.fetchedAt < 5 * 60 * 1000;
 
-const response = await fetch(
-
-
-`/api/coingecko?vs_currency=usd&ids=${encodeURIComponent(uniqueIds)}`,
-
-);
-
-  if (response.ok) {
-    data = await response.json();
+  if (cacheIsRecent) {
+    data = cache.data;
   } else {
-    console.warn(
-      `CoinGecko indisponible (${response.status}). Utilisation des sources secondaires.`
+    const response = await fetch(
+      `/api/coingecko?vs_currency=usd&ids=${encodeURIComponent(uniqueIds)}`
     );
+
+    if (response.ok) {
+      data = await response.json();
+      coinGeckoCacheRef.current = {
+        ids: uniqueIds,
+        fetchedAt: Date.now(),
+        data: Array.isArray(data) ? data : [],
+      };
+      coinGeckoFresh = true;
+    } else {
+      console.warn(
+        `CoinGecko indisponible (${response.status}). Utilisation des sources secondaires.`
+      );
+      // On réutilise la dernière réponse connue si elle a moins de 30 min
+      if (
+        cache.ids === uniqueIds &&
+        Date.now() - cache.fetchedAt < 30 * 60 * 1000
+      ) {
+        data = cache.data;
+      }
+    }
   }
 } catch (coinGeckoError) {
   console.warn(
@@ -1797,6 +2320,47 @@ try {
     "CoinLore inaccessible. Utilisation des autres sources secondaires.",
     coinLoreError
   );
+}
+
+// Source supplémentaire : Binance (données publiques, sans clé)
+const binanceBySymbol = new Map();
+
+try {
+  const binanceResponse = await fetch(
+    "https://data-api.binance.vision/api/v3/ticker/price"
+  );
+
+  if (binanceResponse.ok) {
+    const tickers = await binanceResponse.json();
+    const byQuote = { USDT: new Map(), USDC: new Map(), FDUSD: new Map() };
+
+    (Array.isArray(tickers) ? tickers : []).forEach((ticker) => {
+      const pair = String(ticker?.symbol || "");
+      const price = Number(ticker?.price);
+
+      if (!(price > 0)) {
+        return;
+      }
+
+      for (const quote of Object.keys(byQuote)) {
+        if (pair.endsWith(quote)) {
+          byQuote[quote].set(pair.slice(0, -quote.length), price);
+          break;
+        }
+      }
+    });
+
+    // Priorité aux paires en USDT, puis USDC, puis FDUSD
+    ["FDUSD", "USDC", "USDT"].forEach((quote) => {
+      byQuote[quote].forEach((price, base) => {
+        binanceBySymbol.set(base, price);
+      });
+    });
+  } else {
+    console.warn(`Binance indisponible (${binanceResponse.status}).`);
+  }
+} catch (binanceError) {
+  console.warn("Binance inaccessible.", binanceError);
 }
 
 const coinLoreBySymbol = new Map(
@@ -1917,13 +2481,77 @@ const coinLoreCoin =
     ? coinLoreByName.get(assetNameKey)
     : null);
 
-           let currentPrice =
-  coinData?.currentPrice !== null &&
-  coinData?.currentPrice !== undefined
-    ? coinData.currentPrice
-    : Number(coinLoreCoin?.price_usd) > 0
-      ? Number(coinLoreCoin.price_usd)
-      : asset.currentPrice;
+            // ------------------------------------------------------
+            // Vérification du prix par plusieurs sources
+            // ------------------------------------------------------
+            const candidates = [];
+
+            // CoinGecko (réponse gardée jusqu'à 5 min) et CoinLore
+            // (mis à jour lentement) sont des sources "lentes" : elles
+            // peuvent confirmer un prix, pas contredire une source rapide.
+            if (
+              coinData?.currentPrice !== null &&
+              coinData?.currentPrice !== undefined
+            ) {
+              candidates.push({
+                source: "CoinGecko",
+                price: coinData.currentPrice,
+                slow: true,
+              });
+            }
+
+            const binanceGuardKey = String(asset.dbId);
+            const todayKeyForBinance = new Date()
+              .toISOString()
+              .slice(0, 10);
+
+            if (
+              binanceBlockedRef.current[binanceGuardKey] &&
+              binanceBlockedRef.current[binanceGuardKey] !==
+                todayKeyForBinance
+            ) {
+              delete binanceBlockedRef.current[binanceGuardKey];
+            }
+
+            const binancePrice = assetSymbol
+              ? binanceBySymbol.get(assetSymbol)
+              : null;
+
+            // Contrôle d'identité : avec un CoinGecko tout frais, un écart
+            // de plus de 30 % veut dire que Binance parle d'une autre
+            // crypto qui a le même symbole.
+            if (
+              binancePrice &&
+              coinGeckoFresh &&
+              Number(coinData?.currentPrice) > 0 &&
+              Math.abs(binancePrice - coinData.currentPrice) /
+                coinData.currentPrice >
+                0.3
+            ) {
+              binanceBlockedRef.current[binanceGuardKey] =
+                todayKeyForBinance;
+              console.warn(
+                `Binance ignoré pour ${asset.id} : symbole ${assetSymbol} sans doute partagé avec une autre crypto.`
+              );
+            }
+
+            if (
+              binancePrice &&
+              !binanceBlockedRef.current[binanceGuardKey]
+            ) {
+              candidates.push({
+                source: "Binance",
+                price: binancePrice,
+              });
+            }
+
+            if (Number(coinLoreCoin?.price_usd) > 0) {
+              candidates.push({
+                source: "CoinLore",
+                price: Number(coinLoreCoin.price_usd),
+                slow: true,
+              });
+            }
 
             let priceChange24h =
               coinData?.priceChange24h !== null &&
@@ -1931,11 +2559,7 @@ const coinLoreCoin =
                 ? coinData.priceChange24h
                 : asset.priceChange24h;
 
-            if (
-  (!Number.isFinite(Number(currentPrice)) ||
-    Number(currentPrice) <= 0) &&
-  asset.contractAddress
-) {
+            if (asset.contractAddress) {
               try {
                 const dexResponse = await fetch(
                   `https://api.dexscreener.com/latest/dex/tokens/${asset.contractAddress}`
@@ -1949,7 +2573,7 @@ const coinLoreCoin =
                     dexChainAliases[asset.network] ||
                     asset.network;
 
-                  const validPairs = (
+                  const bestPair = (
                     dexData?.pairs || []
                   )
                     .filter(
@@ -1966,20 +2590,19 @@ const coinLoreCoin =
                         Number(
                           a?.liquidity?.usd || 0
                         )
-                    );
-
-                  const bestPair = validPairs[0];
+                    )[0];
 
                   if (bestPair) {
-                    currentPrice = Number(
-                      bestPair.priceUsd
-                    );
+                    candidates.push({
+                      source: "DexScreener",
+                      price: Number(bestPair.priceUsd),
+                    });
 
                     if (
-                      bestPair?.priceChange?.h24 !==
-                        null &&
-                      bestPair?.priceChange?.h24 !==
-                        undefined
+                      (coinData?.priceChange24h === null ||
+                        coinData?.priceChange24h === undefined) &&
+                      bestPair?.priceChange?.h24 !== null &&
+                      bestPair?.priceChange?.h24 !== undefined
                     ) {
                       priceChange24h = Number(
                         bestPair.priceChange.h24
@@ -1995,11 +2618,104 @@ const coinLoreCoin =
               }
             }
 
+            // Source de secours : DexScreener par le symbole, pour les
+            // cryptos sans adresse de jeton qui n'ont qu'une seule source.
+            // Contrôle d'identité : le prix doit être à moins de 30 % du
+            // prix connu, sinon c'est une autre crypto au même symbole.
+            const hasDexScreener = candidates.some(
+              (candidate) => candidate.source === "DexScreener"
+            );
+            const referenceForDex =
+              Number(coinData?.currentPrice) > 0
+                ? Number(coinData.currentPrice)
+                : Number(asset.currentPrice);
+
+            if (
+              candidates.length < 2 &&
+              !hasDexScreener &&
+              assetSymbol &&
+              referenceForDex > 0
+            ) {
+              try {
+                const searchResponse = await fetch(
+                  `https://api.dexscreener.com/latest/dex/search?q=${encodeURIComponent(
+                    assetSymbol
+                  )}`
+                );
+
+                if (searchResponse.ok) {
+                  const searchData = await searchResponse.json();
+
+                  const bestPair = (searchData?.pairs || [])
+                    .filter(
+                      (pair) =>
+                        String(pair?.baseToken?.symbol || "").toUpperCase() ===
+                          assetSymbol &&
+                        Number(pair?.priceUsd) > 0 &&
+                        Number(pair?.liquidity?.usd || 0) >= 20000 &&
+                        Math.abs(Number(pair.priceUsd) - referenceForDex) /
+                          referenceForDex <=
+                          0.3
+                    )
+                    .sort(
+                      (a, b) =>
+                        Number(b?.liquidity?.usd || 0) -
+                        Number(a?.liquidity?.usd || 0)
+                    )[0];
+
+                  if (bestPair) {
+                    candidates.push({
+                      source: "DexScreener",
+                      price: Number(bestPair.priceUsd),
+                    });
+                  }
+                }
+              } catch (dexSearchError) {
+                console.warn(
+                  `Recherche DexScreener impossible pour ${asset.id} :`,
+                  dexSearchError
+                );
+              }
+            }
+
+            const guardKey = String(asset.dbId);
+
+            const consensus = buildPriceConsensus({
+              candidates,
+              previous:
+                priceGuardRef.current[guardKey] ||
+                (Number(asset.currentPrice) > 0
+                  ? {
+                      confirmedPrice: Number(
+                        asset.currentPrice
+                      ),
+                    }
+                  : null),
+            });
+
+            priceGuardRef.current[guardKey] =
+              consensus.state;
+
+            if (consensus.rejected.length > 0) {
+              console.warn(
+                `Prix écarté(s) pour ${asset.id} :`,
+                consensus.rejected
+              );
+            }
+
+            const currentPrice =
+              consensus.price ?? asset.currentPrice;
+
             return {
               ...asset,
               ...(coinData || {}),
               currentPrice,
               priceChange24h,
+              priceStatus: consensus.status,
+              priceReliable: consensus.reliable,
+              priceTrusted: consensus.trusted,
+              priceSources: consensus.sources,
+              pendingPrice: consensus.pendingPrice,
             };
           })
         );
@@ -2027,6 +2743,16 @@ const coinLoreCoin =
                   refreshedAsset.currentPrice,
                 priceChange24h:
                   refreshedAsset.priceChange24h,
+                priceStatus:
+                  refreshedAsset.priceStatus,
+                priceReliable:
+                  refreshedAsset.priceReliable,
+                priceTrusted:
+                  refreshedAsset.priceTrusted,
+                priceSources:
+                  refreshedAsset.priceSources,
+                pendingPrice:
+                  refreshedAsset.pendingPrice,
               };
             })
           );
@@ -3403,9 +4129,26 @@ const usdcReserveDetails = useMemo(() => {
                                   style={{
                                     ...styles.alertItemTitle,
                                     color:
-                                      alert.type ===
-                                      "trade"
+                                      String(
+                                        alert.direction || ""
+                                      ).startsWith("annuel")
+                                        ? "#b9b2ff"
+                                        : alert.direction ===
+                                          "calme"
+                                        ? "#7fdc8e"
+                                        : alert.direction ===
+                                          "recalage"
                                         ? "#f1c75b"
+                                        : alert.direction ===
+                                          "sell"
+                                        ? "#fda4af"
+                                        : String(
+                                            alert.direction ||
+                                              ""
+                                          ).startsWith(
+                                            "liquidity"
+                                          )
+                                        ? "#8fb3ff"
                                         : "#74e78a",
                                   }}
                                 >
@@ -3417,10 +4160,27 @@ const usdcReserveDetails = useMemo(() => {
                                     styles.alertType
                                   }
                                 >
-                                  {alert.type ===
-                                  "trade"
-                                    ? "TRADER"
-                                    : "CONSERVER"}
+                                  {String(
+                                    alert.direction || ""
+                                  ).startsWith("annuel")
+                                    ? "12 MOIS"
+                                    : alert.direction ===
+                                      "calme"
+                                    ? "CALME"
+                                    : alert.direction ===
+                                      "recalage"
+                                    ? "RECALAGE"
+                                    : alert.direction ===
+                                      "sell"
+                                    ? "VENTE"
+                                    : String(
+                                        alert.direction ||
+                                          ""
+                                      ).startsWith(
+                                        "liquidity"
+                                      )
+                                    ? "LIQUIDITÉ"
+                                    : "RACHAT"}
                                 </span>
                               </div>
 
@@ -4235,284 +4995,195 @@ const usdcReserveDetails = useMemo(() => {
                     }
                    className="ld-crypto-card" data-test={asset.isTest ? "true" : "false"}
                   >
+                    {/* ---- En-tête compact : nom à gauche, prix à droite ---- */}
                     <div
-                      style={
-                        styles.cardHeader
-                      }
+                      style={styles.compactHeader}
                       className="ld-card-header"
                     >
                       <div
-                        style={
-                          styles.tokenIdentity
-                        }
+                        style={styles.tokenIdentity}
                         className="ld-token-identity"
                       >
                         {asset.image ? (
                           <img
-                            src={
-                              asset.image
-                            }
+                            src={asset.image}
                             alt=""
-                            style={
-                              styles.tokenLogo
-                            }
-                            className="ld-token-logo"
+                            style={styles.compactLogo}
+                            className="ld-compact-logo"
                           />
                         ) : (
                           <div
-                            style={
-                              styles.logoPlaceholder
-                            }
-                            className="ld-token-logo ld-token-placeholder"
+                            style={{
+                              ...styles.logoPlaceholder,
+                              ...styles.compactLogo,
+                              fontSize: 15,
+                            }}
+                            className="ld-compact-logo"
                           >
                             {asset.name
-                              ?.slice(
-                                0,
-                                1
-                              )
+                              ?.slice(0, 1)
                               .toUpperCase()}
                           </div>
                         )}
 
-                        <div>
-                         <h3
-  style={
-    styles.cardTitle
-  }
-  className="ld-card-title"
->
-  {asset.symbol ||
-    asset.id}
-</h3>
-
-<span
-  style={
-    styles.cardSymbol
-  }
-  className="ld-card-symbol"
->
-  {asset.name}
-</span> 
+                        <div style={{ minWidth: 0 }}>
+                          <h3
+                            style={styles.compactTitle}
+                            className="ld-compact-title"
+                          >
+                            {asset.symbol || asset.id}
+                          </h3>
+                          <span
+                            style={styles.compactName}
+                            className="ld-compact-name"
+                          >
+                            {asset.name}
+                          </span>
                         </div>
                       </div>
 
+                      <div style={styles.compactPriceBlock}>
+                        <strong
+                          style={styles.compactPrice}
+                          className="ld-compact-price"
+                        >
+                          {formatUSD(asset.currentPrice, true)}
+                        </strong>
+
+                        <div style={styles.compactSubline}>
+                          <span
+                            style={{
+                              color:
+                                asset.priceChange24h >= 0
+                                  ? "#4ade80"
+                                  : "#fb7185",
+                            }}
+                          >
+                            {asset.priceChange24h >= 0 ? "+" : ""}
+                            {Number(
+                              asset.priceChange24h || 0
+                            ).toFixed(2)}{" "}
+                            %
+                          </span>
+
+                          {asset.priceStatus && (
+                            <span
+                              title={
+                                asset.priceStatus === "à confirmer"
+                                  ? `Prix ${formatUSD(asset.pendingPrice, true)} mis de côté en attendant confirmation`
+                                  : (asset.priceSources || []).join(", ")
+                              }
+                              style={{
+                                color:
+                                  asset.priceStatus === "confirmé" ||
+                                  asset.priceStatus === "saut confirmé"
+                                    ? "#7fdc8e"
+                                    : "#f1c75b",
+                              }}
+                            >
+                              {" · "}
+                              {asset.priceStatus === "confirmé"
+                                ? `✓ ${(asset.priceSources || []).length} sources`
+                                : asset.priceStatus === "saut confirmé"
+                                ? "✓ mouvement confirmé"
+                                : asset.priceStatus === "source unique"
+                                ? "⚠ 1 source"
+                                : asset.priceStatus === "à confirmer"
+                                ? "⚠ prix à confirmer"
+                                : asset.priceStatus === "désaccord"
+                                ? "⚠ sources en désaccord"
+                                : "⚠ hors ligne"}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* ---- Chiffres sur 2 colonnes ---- */}
+                    <div
+                      style={styles.compactStats}
+                      className="ld-compact-stats"
+                    >
+                      {[
+                        [
+                          "Quantité",
+                          formatNumber(
+                            asset.quantity,
+                            asset.quantity >= 1000
+                              ? 2
+                              : asset.quantity >= 1
+                              ? 4
+                              : 6
+                          ),
+                        ],
+                        [
+                          "Prix moyen",
+                          formatUSD(asset.buyPrice, true),
+                        ],
+                        ["Investi", formatUSD(investedValue)],
+                        ["Valeur", formatUSD(currentValue)],
+                      ].map(([label, value]) => (
+                        <div
+                          key={label}
+                          style={styles.compactStat}
+                        >
+                          <span style={styles.compactStatLabel}>
+                            {label}
+                          </span>
+                          <strong style={styles.compactStatValue}>
+                            {value}
+                          </strong>
+                        </div>
+                      ))}
+                    </div>
+
+                    {/* ---- Résultat : montant et % dans 2 cases ---- */}
+                    <div style={styles.compactResultRow}>
                       <div
-                        className="ld-change-badge"
                         style={{
-                          ...styles.changeBadge,
-                          color:
-                            asset.priceChange24h >=
-                            0
-                              ? "#4ade80"
-                              : "#fb7185",
-                          background:
-                            asset.priceChange24h >=
-                            0
-                              ? "rgba(74, 222, 128, 0.12)"
-                              : "rgba(251, 113, 133, 0.12)",
+                          ...styles.compactResultBox,
+                          ...(profit >= 0
+                            ? styles.compactResultUp
+                            : styles.compactResultDown),
                         }}
                       >
-                        {asset.priceChange24h >=
-                        0
-                          ? "+"
-                          : ""}
-                        {asset.priceChange24h.toFixed(
-                          2
-                        )}{" "}
-                        %
-                      </div>
-                    </div>
-
-                    <div
-                      style={
-                        styles.priceBlock
-                      }
-                      className="ld-price-block"
-                    >
-                      <span
-                        style={
-                          styles.priceLabel
-                        }
-                        className="ld-price-label"
-                      >
-                        Prix actuel
-                      </span>
-
-                      <strong
-                        style={
-                          styles.currentPrice
-                        }
-                        className="ld-current-price"
-                      >
-                        {formatUSD(
-                          asset.currentPrice,
-                          true
-                        )}
-                      </strong>
-                    </div>
-
-                    <div
-                      style={
-                        styles.dataRows
-                      }
-                      className="ld-data-rows"
-                    >
-                      <div
-                        style={styles.line}
-                        className="ld-data-line"
-                      >
-                        <span
-                          style={
-                            styles.lineLabel
-                          }
-                          className="ld-line-label"
-                        >
-                          Quantité
-                        </span>
-
-                        <strong
-                          style={
-                            styles.lineValue
-                          }
-                          className="ld-line-value"
-                        >
-                          {formatNumber(
-                            asset.quantity
-                          )}
-                        </strong>
-                      </div>
-
-                      <div
-                        style={styles.line}
-                        className="ld-data-line"
-                      >
-                        <span
-                          style={
-                            styles.lineLabel
-                          }
-                          className="ld-line-label"
-                        >
-                          Prix moyen
-                        </span>
-
-                        <strong
-                          style={
-                            styles.lineValue
-                          }
-                          className="ld-line-value"
-                        >
-                          {formatUSD(
-                            asset.buyPrice,
-                            true
-                          )}
-                        </strong>
-                      </div>
-
-                      <div
-                        style={styles.line}
-                        className="ld-data-line"
-                      >
-                        <span
-                          style={
-                            styles.lineLabel
-                          }
-                          className="ld-line-label"
-                        >
-                          Montant investi
-                        </span>
-
-                        <strong
-                          style={
-                            styles.lineValue
-                          }
-                          className="ld-line-value"
-                        >
-                          {formatUSD(
-                            investedValue
-                          )}
-                        </strong>
-                      </div>
-
-                      <div
-                        style={styles.line}
-                        className="ld-data-line"
-                      >
-                        <span
-                          style={
-                            styles.lineLabel
-                          }
-                          className="ld-line-label"
-                        >
-                          Valeur actuelle
-                        </span>
-
-                        <strong
-                          style={
-                            styles.lineValue
-                          }
-                          className="ld-line-value"
-                        >
-                          {formatUSD(
-                            currentValue
-                          )}
-                        </strong>
-                      </div>
-                    </div>
-
-                    <div
-                      style={
-                        styles.profitBox
-                      }
-                      className="ld-profit-box"
-                    >
-                      <div>
-                        <span
-                          style={
-                            styles.profitLabel
-                          }
-                          className="ld-profit-label"
-                        >
+                        <span style={styles.compactResultLabel}>
                           Résultat
                         </span>
-
                         <strong
-                          className="ld-profit-value"
                           style={{
-                            ...styles.profitValue,
+                            ...styles.compactResultValue,
                             color:
-                              profit >= 0
+                              profit >= 0 ? "#4ade80" : "#fb7185",
+                          }}
+                        >
+                          {profit >= 0 ? "+" : ""}
+                          {formatUSD(profit)}
+                        </strong>
+                      </div>
+
+                      <div
+                        style={{
+                          ...styles.compactResultBox,
+                          ...(profit >= 0
+                            ? styles.compactResultUp
+                            : styles.compactResultDown),
+                          ...styles.compactResultPercent,
+                        }}
+                      >
+                        <strong
+                          style={{
+                            ...styles.compactResultValue,
+                            color:
+                              performance >= 0
                                 ? "#4ade80"
                                 : "#fb7185",
                           }}
                         >
-                          {profit >= 0
-                            ? "+"
-                            : ""}
-                          {formatUSD(
-                            profit
-                          )}
+                          {performance >= 0 ? "+" : ""}
+                          {performance.toFixed(2)} %
                         </strong>
                       </div>
-
-                      <strong
-                        className="ld-card-performance"
-                        style={{
-                          ...styles.performance,
-                          color:
-                            performance >=
-                            0
-                              ? "#4ade80"
-                              : "#fb7185",
-                        }}
-                      >
-                        {performance >= 0
-                          ? "+"
-                          : ""}
-                        {performance.toFixed(
-                          2
-                        )}{" "}
-                        %
-                      </strong>
                     </div>
                                         <div
                       style={styles.strategyBox}
@@ -4523,26 +5194,10 @@ const usdcReserveDetails = useMemo(() => {
                         className="ld-strategy-top-row"
                       >
                         <div
-                          style={styles.strategyLabel}
-                          className="ld-strategy-label"
-                        >
-                          <span className="ld-strategy-label-desktop">
-                            Stratégie de position
-                          </span>
-                          <span className="ld-strategy-label-mobile">
-                            Stratégies
-                          </span>
-
-                          <span
-                            style={styles.strategyInfo}
-                            title="Mode de gestion de cette position"
-                          >
-                            i
-                          </span>
-                        </div>
-
-                        <div
-                          style={styles.strategyControls}
+                          style={{
+                            ...styles.strategyControls,
+                            justifyContent: "flex-start",
+                          }}
                           className="ld-strategy-controls"
                         >
                           <button
@@ -4640,205 +5295,317 @@ const usdcReserveDetails = useMemo(() => {
                               
                             </span>
                           </button>
-
-                       
                         </div>
+
+                        {(() => {
+                          const auto =
+                            autoLevelsByAsset[String(asset.dbId)];
+
+                          if (!auto || auto.status !== "ok") {
+                            return <span />;
+                          }
+
+                          const trendColor =
+                            auto.trend === "hausse"
+                              ? "#4ade80"
+                              : auto.trend === "baisse"
+                              ? "#fb7185"
+                              : "#cfd8d2";
+
+                          return (
+                            <span style={styles.compactBadges}>
+                              {auto.provisional && (
+                                <span
+                                  style={{
+                                    ...styles.autoTrendBadge,
+                                    color: "#8fb3ff",
+                                    borderColor: "#8fb3ff",
+                                  }}
+                                >
+                                  Provisoire
+                                </span>
+                              )}
+
+                              {auto.stormMode && (
+                                <span
+                                  style={{
+                                    ...styles.autoTrendBadge,
+                                    color: "#f1c75b",
+                                    borderColor: "#f1c75b",
+                                  }}
+                                >
+                                  ⚠ Extrême
+                                </span>
+                              )}
+
+                              <span
+                                style={{
+                                  ...styles.autoTrendBadge,
+                                  color: trendColor,
+                                  borderColor: trendColor,
+                                }}
+                              >
+                                {auto.trend === "hausse"
+                                  ? "▲ Hausse"
+                                  : auto.trend === "baisse"
+                                  ? "▼ Baisse"
+                                  : "● Neutre"}
+                              </span>
+                            </span>
+                          );
+                        })()}
                       </div>
 
-                      {strategyModes[
-                        String(asset.dbId)
-                      ] === "hold" && (
-                        <div
-                          style={styles.strategyLevelsBox}
-                        >
-                                                   <div
-                            style={{
-                              ...styles.strategyLevelsTitle,
-                              justifyContent: "space-between",
-                            }}
-                          >
-                            <div
-                              style={{
-                                display: "flex",
-                                alignItems: "center",
-                                gap: 6,
-                              }}
-                            >
-                              <span>
-                                Niveaux de rechargement
-                              </span>
+                      {(() => {
+                        const auto =
+                          autoLevelsByAsset[
+                            String(asset.dbId)
+                          ];
 
-                              <span
-                                style={styles.strategyInfo}
+                        if (!auto || auto.status !== "ok") {
+                          return (
+                            <div
+                              style={styles.strategyLevelsBox}
+                            >
+                              <div
+                                style={styles.strategyLevelsTitle}
                               >
-                                i
-                              </span>
+                                Paliers automatiques
+                              </div>
+
+                              <div style={styles.autoLevelsNote}>
+                                {!auto
+                                  ? "Chargement de l’historique des prix…"
+                                  : auto.status === "prix_suspect"
+                                  ? `Prix suspect ignoré : ${auto.explanation}`
+                                  : "Historique des prix indisponible pour cette crypto."}
+                              </div>
                             </div>
+                          );
+                        }
 
-                            <button
-                              type="button"
-                              onClick={() =>
-                                openStrategyLevelsEditor(asset)
-                              }
-                              style={{
-                                padding: "4px 10px",
-                                border:
-                                  "1px solid rgba(94,219,54,.55)",
-                                borderRadius: 6,
-                                background:
-                                  "rgba(49,145,54,.12)",
-                                color: "#8fea79",
-                                fontSize: 10,
-                                fontWeight: 850,
-                                cursor: "pointer",
-                              }}
-                            >
-                              Modifier
-                            </button>
-                          </div>
+                        const trendColor =
+                          auto.trend === "hausse"
+                            ? "#4ade80"
+                            : auto.trend === "baisse"
+                            ? "#fb7185"
+                            : "#cfd8d2";
 
-                          <div
-                            style={styles.strategyHoldLevels}
-                          >
-                            <div
-                              style={styles.strategyHoldLevel}
-                            >
-                              <span
-                                style={{
-                                  ...styles.strategyDot,
-                                  background: "#22df62",
-                                }}
-                              />
-                              <strong>
-                                {strategyLevels[String(asset.dbId)]?.best
-                                  ? `$${strategyLevels[String(asset.dbId)].best}`
-                                  : "—"}
-                              </strong>
-                            </div>
+                        const trendText =
+                          auto.trend === "hausse"
+                            ? "▲ Hausse"
+                            : auto.trend === "baisse"
+                            ? "▼ Baisse"
+                            : "● Neutre";
 
-                            <div
-                              style={styles.strategyHoldLevel}
-                            >
-                              <span
-                                style={{
-                                  ...styles.strategyDot,
-                                  background: "#ffd52a",
-                                }}
-                              />
-                              <strong>
-                                {strategyLevels[String(asset.dbId)]?.good
-                                  ? `$${strategyLevels[String(asset.dbId)].good}`
-                                  : "—"}
-                              </strong>
-                            </div>
+                        const rows = [
+                          {
+                            key: "moyen",
+                            label: "Moyen",
+                            dot: "#22df62",
+                            buy: auto.buyLevels[0],
+                            sell: auto.sellLevels[0],
+                          },
+                          {
+                            key: "bon",
+                            label: "Bon",
+                            dot: "#ffd52a",
+                            buy: auto.buyLevels[1],
+                            sell: auto.sellLevels[1],
+                          },
+                          {
+                            key: "meilleur",
+                            label: "Meilleur",
+                            dot: "#ff7900",
+                            buy: auto.buyLevels[2],
+                            sell: auto.sellLevels[2],
+                          },
+                        ];
 
-                            <div
-                              style={styles.strategyHoldLevel}
-                            >
-                              <span
-                                style={{
-                                  ...styles.strategyDot,
-                                  background: "#ff7900",
-                                }}
-                              />
-                              <strong>
-                                {strategyLevels[String(asset.dbId)]?.average
-                                  ? `$${strategyLevels[String(asset.dbId)].average}`
-                                  : "—"}
-                              </strong>
-                            </div>
-                          </div>
-                        </div>
-                      )}
-
-                      {strategyModes[
-                        String(asset.dbId)
-                      ] === "trade" && (
-                        <div
-                          style={styles.strategyLevelsBox}
-                        >
-                          <div
+                        const cell = (level, isLiquidity = false) => (
+                          <strong
                             style={{
-                              ...styles.strategyLevelsTitle,
-                              justifyContent: "space-between",
+                              ...styles.autoLevelCell,
+                              ...(isLiquidity
+                                ? styles.autoLiquidityCell
+                                : {}),
+                              ...(level?.reached || level?.near
+                                ? styles.autoLevelCellReached
+                                : {}),
                             }}
+                            title={
+                              level
+                                ? `${level.distancePercent > 0 ? "+" : ""}${level.distancePercent} % du prix actuel${
+                                    level.strength
+                                      ? ` · zone ${level.strength}`
+                                      : ""
+                                  }`
+                                : ""
+                            }
                           >
-                            <div
-                              style={{
-                                display: "flex",
-                                alignItems: "center",
-                                gap: 6,
-                              }}
-                            >
-                              <span>
-                                Niveaux de sortie
-                              </span>
+                            {level
+                              ? formatUSD(level.price, true)
+                              : "—"}
+                          </strong>
+                        );
 
-                              <span
-                                style={styles.strategyInfo}
-                              >
-                                i
-                              </span>
-                            </div>
-
-                            <button
-                              type="button"
-                              onClick={() =>
-                                openTraderLevelsEditor(asset)
-                              }
-                              style={{
-                                padding: "4px 10px",
-                                border:
-                                  "1px solid rgba(94,219,54,.55)",
-                                borderRadius: 6,
-                                background:
-                                  "rgba(49,145,54,.12)",
-                                color: "#8fea79",
-                                fontSize: 10,
-                                fontWeight: 850,
-                                cursor: "pointer",
-                              }}
-                            >
-                              Modifier
-                            </button>
-                          </div>
-
+                        return (
                           <div
-                            style={styles.strategyTradeLevels}
+                            style={styles.strategyLevelsBox}
                           >
-                            {[0, 1, 2, 3].map((index) => {
-                              const level =
-                                traderLevels[
-                                  String(asset.dbId)
-                                ]?.[index];
+                            <div style={styles.autoLevelsGrid}>
+                              <span />
+                              <span
+                                style={{
+                                  ...styles.autoLevelsHead,
+                                  color: "#4ade80",
+                                }}
+                              >
+                                Rachat
+                              </span>
+                              <span
+                                style={{
+                                  ...styles.autoLevelsHead,
+                                  color: "#fda4af",
+                                }}
+                              >
+                                Vente
+                              </span>
 
-                              const hasPrice =
-                                String(
-                                  level?.price ?? ""
-                                ).trim() !== "";
-
-                              const hasPercent =
-                                String(
-                                  level?.percent ?? ""
-                                ).trim() !== "";
-
-                              return (
+                              {rows.flatMap((row) => [
                                 <span
-                                  key={`trade-level-${index}`}
+                                  key={`${row.key}-label`}
+                                  style={styles.autoRowLabel}
                                 >
-                                  {hasPrice
-                                    ? `$${level.price}`
-                                    : "—"}{" "}
-                                  →{" "}
-                                  {hasPercent
-                                    ? `${level.percent} %`
-                                    : "— %"}
-                                </span>
-                              );
-                            })}
+                                  <span
+                                    style={{
+                                      ...styles.autoDot,
+                                      background: row.dot,
+                                    }}
+                                  />
+                                  {row.label}
+                                </span>,
+                                <span key={`${row.key}-buy`}>
+                                  {cell(row.buy)}
+                                </span>,
+                                <span key={`${row.key}-sell`}>
+                                  {cell(row.sell)}
+                                </span>,
+                              ])}
+                            </div>
+
+                            {/* Les 3 prochains niveaux majeurs du marché,
+                                de chaque côté : la vue d'ensemble */}
+                            {(auto.majorLevels?.above?.length > 0 ||
+                              auto.majorLevels?.below?.length > 0) && (
+                              <div style={styles.majorBox}>
+                                <div style={styles.majorTitle}>
+                                  Prochains niveaux majeurs du marché
+                                </div>
+
+                                {[
+                                  {
+                                    key: "above",
+                                    label: "▲ Hausse",
+                                    color: "#fda4af",
+                                    levels: auto.majorLevels?.above || [],
+                                  },
+                                  {
+                                    key: "below",
+                                    label: "▼ Baisse",
+                                    color: "#4ade80",
+                                    levels: auto.majorLevels?.below || [],
+                                  },
+                                ].map((side) => (
+                                  <div
+                                    key={side.key}
+                                    style={styles.majorRow}
+                                  >
+                                    <span
+                                      style={{
+                                        ...styles.majorSide,
+                                        color: side.color,
+                                      }}
+                                    >
+                                      {side.label}
+                                    </span>
+
+                                    <span style={styles.majorValues}>
+                                      {side.levels.length === 0
+                                        ? "—"
+                                        : side.levels.map((level) => (
+                                            <span
+                                              key={`${side.key}-${level.price}`}
+                                              style={{
+                                                ...styles.majorValue,
+                                                ...(level.origin ===
+                                                "capitulation estimée"
+                                                  ? { color: "#f1c75b" }
+                                                  : {}),
+                                              }}
+                                              title={`${level.origin}${
+                                                level.date
+                                                  ? ` · ${new Date(
+                                                      level.date
+                                                    ).toLocaleDateString(
+                                                      "fr-FR",
+                                                      {
+                                                        month: "short",
+                                                        year: "numeric",
+                                                      }
+                                                    )}`
+                                                  : ""
+                                              }`}
+                                            >
+                                              {formatUSD(level.price, true)}{" "}
+                                              <span
+                                                style={styles.majorPercent}
+                                              >
+                                                ({level.distancePercent > 0
+                                                  ? "+"
+                                                  : ""}
+                                                {level.distancePercent} %)
+                                                {level.origin ===
+                                                "capitulation estimée"
+                                                  ? " capitulation estimée"
+                                                  : level.origin ===
+                                                    "projection"
+                                                  ? " projection"
+                                                  : ""}
+                                              </span>
+                                            </span>
+                                          ))}
+                                    </span>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+
+
+                            <div style={styles.autoLevelsNote}>
+                              {auto.provisional
+                                ? "Paliers provisoires : pas encore d’historique pour cette crypto (l’appli enregistre son prix chaque jour)"
+                                : auto.recalCount > 0 && auto.calm
+                                ? "Marché stabilisé : paliers resserrés"
+                                : auto.recalCount > 0
+                                ? `Recalculés ${auto.recalCount} fois aujourd’hui après de forts mouvements`
+                                : "Paliers du jour · recalculés automatiquement"}
+                              {auto.historySource
+                                ? ` · historique : ${auto.historySource}`
+                                : ""}
+                              {historyUpdatedAt
+                                ? ` · mis à jour à ${historyUpdatedAt.toLocaleTimeString(
+                                    "fr-FR",
+                                    {
+                                      hour: "2-digit",
+                                      minute: "2-digit",
+                                    }
+                                  )}`
+                                : ""}
+                            </div>
                           </div>
-                        </div>
-                      )}
+                        );
+                      })()}
                     </div>
                     <div
                       style={
@@ -8379,7 +9146,7 @@ const responsiveCss = `
     }
 
     .ld-card-actions {
-      grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+      grid-template-columns: repeat(auto-fit, minmax(70px, 1fr)) !important;
       gap: 6px !important;
       margin-top: 8px !important;
     }
@@ -8392,6 +9159,11 @@ const responsiveCss = `
       line-height: 1.15 !important;
       white-space: nowrap !important;
     }
+  }
+
+  @media (max-width: 400px) {
+    .ld-compact-stats { grid-template-columns: 1fr !important; }
+    .ld-compact-price { font-size: 19px !important; }
   }
 
   @media (max-width: 500px) {
@@ -8557,7 +9329,7 @@ const styles = {
 
   alertCenter: {
     position: "relative",
-    zIndex: 20,
+    zIndex: 60,
   },
 
   alertButton: {
@@ -9019,7 +9791,7 @@ const styles = {
   },
 
   cryptoCard: {
-    padding: 19,
+    padding: 14,
     border:
       "1px solid rgba(76, 89, 81, .55)",
     borderRadius: 18,
@@ -9158,10 +9930,7 @@ const styles = {
     fontSize: 17,
   },
     strategyBox: {
-    marginTop: 17,
-    paddingTop: 12,
-    borderTop:
-      "1px solid rgba(78,91,83,.5)",
+    marginTop: 10,
   },
 
   strategyTopRow: {
@@ -9284,8 +10053,8 @@ strategyChoiceText: {
   },
 
   strategyLevelsBox: {
-    marginTop: 9,
-    padding: "8px 9px",
+    marginTop: 8,
+    padding: "6px 8px",
     border:
       "1px solid rgba(36,133,64,.52)",
     borderLeft:
@@ -9343,16 +10112,303 @@ strategyChoiceText: {
       "repeat(4, minmax(0, 1fr))",
     gap: 6,
   },
+
+  compactHeader: {
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 10,
+  },
+
+  compactLogo: {
+    width: 34,
+    height: 34,
+    flexShrink: 0,
+    borderRadius: "50%",
+    objectFit: "cover",
+  },
+
+  compactTitle: {
+    margin: 0,
+    overflow: "hidden",
+    textOverflow: "ellipsis",
+    whiteSpace: "nowrap",
+    fontSize: 16,
+    color: "#f1d18a",
+  },
+
+  compactName: {
+    display: "block",
+    marginTop: 1,
+    overflow: "hidden",
+    textOverflow: "ellipsis",
+    whiteSpace: "nowrap",
+    color: "#77827b",
+    fontSize: 11,
+    fontWeight: 700,
+  },
+
+  compactPriceBlock: {
+    textAlign: "right",
+    flexShrink: 0,
+  },
+
+  compactPrice: {
+    display: "block",
+    fontSize: 21,
+    lineHeight: 1.15,
+    color: "#f5f6f4",
+    whiteSpace: "nowrap",
+  },
+
+  compactSubline: {
+    marginTop: 2,
+    fontSize: 11,
+    fontWeight: 700,
+    whiteSpace: "nowrap",
+  },
+
+  compactStats: {
+    display: "grid",
+    gridTemplateColumns: "repeat(2, minmax(0, 1fr))",
+    columnGap: 16,
+    marginTop: 10,
+    paddingTop: 7,
+    borderTop: "1px solid rgba(78,91,83,.45)",
+  },
+
+  compactStat: {
+    display: "flex",
+    justifyContent: "space-between",
+    alignItems: "baseline",
+    gap: 6,
+    padding: "3px 0",
+    minWidth: 0,
+  },
+
+  compactStatLabel: {
+    color: "#8e9891",
+    fontSize: 13,
+    whiteSpace: "nowrap",
+  },
+
+  compactStatValue: {
+    color: "#eef3ef",
+    fontSize: 13,
+    textAlign: "right",
+    overflowWrap: "anywhere",
+  },
+
+  compactResultRow: {
+    display: "grid",
+    gridTemplateColumns: "minmax(0, 1fr) auto",
+    gap: 8,
+    marginTop: 7,
+  },
+
+  compactResultBox: {
+    padding: "5px 10px",
+    borderRadius: 8,
+    border: "1px solid",
+    textAlign: "left",
+  },
+
+  compactResultUp: {
+    background: "rgba(74,222,128,.08)",
+    borderColor: "rgba(74,222,128,.25)",
+  },
+
+  compactResultDown: {
+    background: "rgba(251,113,133,.08)",
+    borderColor: "rgba(251,113,133,.25)",
+  },
+
+  compactResultPercent: {
+    display: "grid",
+    placeItems: "center",
+    minWidth: 92,
+  },
+
+  compactResultLabel: {
+    display: "block",
+    color: "#8e9891",
+    fontSize: 10,
+  },
+
+  compactResultValue: {
+    display: "block",
+    fontSize: 16,
+    whiteSpace: "nowrap",
+  },
+
+  compactBadges: {
+    display: "flex",
+    flexWrap: "wrap",
+    justifyContent: "flex-end",
+    gap: 4,
+  },
+
+  liquidityLine: {
+    marginTop: 7,
+    padding: "6px 8px",
+    borderRadius: 6,
+    border: "1px solid rgba(110,150,230,.45)",
+    background: "rgba(20,32,60,.55)",
+    color: "#c9d6f5",
+    fontSize: 12,
+    lineHeight: 1.45,
+    textAlign: "left",
+  },
+
+  liquidityLineNear: {
+    border: "1px solid rgba(255,213,42,.9)",
+  },
+
+  majorBox: {
+    marginTop: 8,
+    padding: "7px 9px",
+    border: "1px solid rgba(78,91,83,.55)",
+    borderRadius: 8,
+    background: "rgba(3,15,11,.65)",
+    textAlign: "left",
+  },
+
+  majorTitle: {
+    marginBottom: 4,
+    color: "#9aa69f",
+    fontSize: 11,
+    fontWeight: 700,
+  },
+
+  majorRow: {
+    display: "grid",
+    gridTemplateColumns: "62px minmax(0, 1fr)",
+    gap: 6,
+    padding: "3px 0",
+    alignItems: "start",
+  },
+
+  majorSide: {
+    fontSize: 12,
+    fontWeight: 700,
+    whiteSpace: "nowrap",
+  },
+
+  majorValues: {
+    display: "flex",
+    flexWrap: "wrap",
+    columnGap: 10,
+    rowGap: 2,
+    fontSize: 12,
+    color: "#e6ece8",
+  },
+
+  majorValue: {
+    fontWeight: 700,
+    whiteSpace: "nowrap",
+  },
+
+  majorPercent: {
+    color: "#7f8c85",
+    fontWeight: 600,
+    fontSize: 11,
+  },
+
+  priceTrust: {
+    marginTop: 2,
+    fontSize: 10,
+    fontWeight: 700,
+  },
+
+  autoTrendBadge: {
+    padding: "3px 8px",
+    border: "1px solid",
+    borderRadius: 6,
+    fontSize: 10,
+    fontWeight: 850,
+    whiteSpace: "nowrap",
+  },
+
+  autoLevelsGrid: {
+    display: "grid",
+    gridTemplateColumns:
+      "76px minmax(0, 1fr) minmax(0, 1fr)",
+    alignItems: "center",
+    gap: 4,
+  },
+
+  autoLevelsHead: {
+    textAlign: "center",
+    fontSize: 11,
+    fontWeight: 850,
+  },
+
+  autoRowLabel: {
+    display: "flex",
+    alignItems: "center",
+    gap: 6,
+    minWidth: 0,
+    color: "#bfc7c1",
+    fontSize: 11,
+    fontWeight: 700,
+    whiteSpace: "nowrap",
+  },
+
+  autoDot: {
+    width: 10,
+    height: 10,
+    flexShrink: 0,
+    borderRadius: "50%",
+  },
+
+  autoLevelCell: {
+    display: "block",
+    padding: "5px 3px",
+    border:
+      "1px solid rgba(35,118,61,.45)",
+    borderRadius: 7,
+    background:
+      "rgba(2,15,10,.82)",
+    color: "#e2e8e3",
+    fontSize: 13,
+    fontWeight: 600,
+    textAlign: "center",
+    whiteSpace: "nowrap",
+    overflow: "hidden",
+    textOverflow: "ellipsis",
+  },
+
+  autoLiquidityCell: {
+    border:
+      "1px solid rgba(110,150,230,.55)",
+    background:
+      "rgba(20,32,60,.55)",
+  },
+
+  autoLevelCellReached: {
+    border:
+      "1px solid rgba(255,213,42,.95)",
+    boxShadow:
+      "0 0 10px rgba(255,213,42,.25)",
+  },
+
+  autoLevelsNote: {
+    marginTop: 8,
+    color: "#7f8c85",
+    fontSize: 10,
+    fontWeight: 600,
+  },
   cardActions: {
     display: "grid",
     gridTemplateColumns:
-      "repeat(2, minmax(0, 1fr))",
-    gap: 9,
-    marginTop: 17,
+      "repeat(auto-fit, minmax(70px, 1fr))",
+    gap: 5,
+    marginTop: 10,
   },
 
   editButton: {
-    padding: "12px 13px",
+    padding: "8px 4px",
+    fontSize: 12,
     border:
       "1px solid rgba(87,199,63,.58)",
     borderRadius: 10,
@@ -9364,7 +10420,8 @@ strategyChoiceText: {
   },
 
   sellButton: {
-    padding: "12px 13px",
+    padding: "8px 4px",
+    fontSize: 12,
     border:
       "1px solid rgba(251,113,133,.48)",
     borderRadius: 10,
@@ -9376,7 +10433,8 @@ strategyChoiceText: {
   },
 
   historyButton: {
-    padding: "12px 13px",
+    padding: "8px 4px",
+    fontSize: 12,
     border:
       "1px solid rgba(213,167,75,.45)",
     borderRadius: 10,
@@ -9388,7 +10446,8 @@ strategyChoiceText: {
   },
 
   deleteButton: {
-    padding: "12px 13px",
+    padding: "8px 4px",
+    fontSize: 12,
     border:
       "1px solid rgba(239,68,68,.4)",
     borderRadius: 10,

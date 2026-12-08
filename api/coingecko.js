@@ -39,6 +39,14 @@ export default async function handler(req, res) {
       });
     }
 
+    // NOUVEAU : Vercel garde la réponse 5 minutes en mémoire.
+    // Le téléphone et l'ordi se partagent la même réponse, ce qui
+    // économise les 10 000 demandes gratuites par mois de CoinGecko.
+    res.setHeader(
+      "Cache-Control",
+      "s-maxage=300, stale-while-revalidate=60"
+    );
+
     return res
       .status(200)
       .setHeader("Content-Type", "application/json")
