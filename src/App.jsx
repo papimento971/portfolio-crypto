@@ -1226,68 +1226,8 @@ export default function App() {
     }
 
     const sales = data || [];
-    const { data: existingReserveSales, error: reserveReadError } =
-      await supabase
-        .from("usdc_reserve_movements")
-        .select("related_transaction_id")
-        .eq("movement_type", "sale");
-
-    if (reserveReadError) {
-      console.error(
-        "Erreur lecture registre USDC :",
-        reserveReadError
-      );
-    } else {
-      const existingTransactionIds = new Set(
-        (existingReserveSales || [])
-          .map((movement) =>
-            Number(movement.related_transaction_id)
-          )
-          .filter(Number.isFinite)
-      );
-
-      const missingReserveSales = sales
-        .filter(
-          (transaction) =>
-            !existingTransactionIds.has(
-              Number(transaction.id)
-            )
-        )
-        .map((transaction) => ({
-          source_portfolio_id:
-            transaction.portfolio_id ?? null,
-          source_crypto:
-            String(transaction.crypto || ""),
-          destination_portfolio_id: null,
-          destination_crypto: null,
-          movement_type: "sale",
-          amount_usdc:
-            Number(transaction.quantity || 0) *
-            Number(transaction.unit_price || 0),
-          related_transaction_id:
-            transaction.id,
-        }))
-        .filter(
-          (movement) =>
-            movement.source_crypto &&
-            Number.isFinite(movement.amount_usdc) &&
-            movement.amount_usdc > 0
-        );
-
-      if (missingReserveSales.length > 0) {
-        const { error: reserveInsertError } =
-          await supabase
-            .from("usdc_reserve_movements")
-            .insert(missingReserveSales);
-
-        if (reserveInsertError) {
-          console.error(
-            "Erreur synchronisation ventes vers registre USDC :",
-            reserveInsertError
-          );
-        }
-      }
-    }
+    // Lecture seule : ne jamais recréer des mouvements USDC historiques
+    // au chargement. Toute régularisation doit être explicite et traçable.
            const {
       data: reserveMovements,
       error: reserveMovementsError,
@@ -1363,6 +1303,23 @@ export default function App() {
             !Number.isFinite(amount) ||
             amount <= 0
           ) {
+            return;
+          }
+
+          // Régularisation explicite du solde USDC, sans vente ni achat.
+          if (movement.movement_type === "adjustment") {
+            const reserve = ensureReserve(
+              movement.source_portfolio_id,
+              sourceCrypto
+            );
+
+            if (!reserve) return;
+
+            reserve.availableUsdc -= amount;
+            reserve.movements.push({
+              ...movement,
+              reserveDirection: "out",
+            });
             return;
           }
 
@@ -1762,8 +1719,27 @@ export default function App() {
 
     let isCancelled = false;
 
+   async function fetchCoinLoreAssets() {
+  const response = await fetch(
+    "https://api.coinlore.net/api/tickers/?start=0&limit=100"
+  );
+
+  if (!response.ok) {
+    throw new Error(
+      `CoinLore HTTP ${response.status}`
+    );
+  }
+
+  const result = await response.json();
+
+  return Array.isArray(result?.data)
+    ? result.data
+    : [];
+}
     async function fetchPricesAndMetadata() {
       try {
+     
+ 
         const uniqueIds = [
           ...new Set(assets.map((asset) => asset.id)),
         ]
@@ -1774,19 +1750,95 @@ export default function App() {
           return;
         }
 
-        const response = await fetch(
-          `https://api.coingecko.com/api/v3/coins/markets?vs_currency=usd&ids=${uniqueIds}&price_change_percentage=24h`
-        );
+     let data = [];
 
-        if (!response.ok) {
-          throw new Error("Erreur prix CoinGecko");
-        }
+try {
+  const coinGeckoApiKey =
+    import.meta.env.VITE_COINGECKO_API_KEY;
 
-        const data = await response.json();
+const response = await fetch(
 
-        if (isCancelled) {
-          return;
-        }
+
+`/api/coingecko?vs_currency=usd&ids=${encodeURIComponent(uniqueIds)}`,
+
+);
+
+  if (response.ok) {
+    data = await response.json();
+  } else {
+    console.warn(
+      `CoinGecko indisponible (${response.status}). Utilisation des sources secondaires.`
+    );
+  }
+} catch (coinGeckoError) {
+  console.warn(
+    "CoinGecko inaccessible. Utilisation des sources secondaires.",
+    coinGeckoError
+  );
+}
+
+   if (isCancelled) {
+  return;
+}
+
+let coinLoreData = [];
+
+try {
+  console.log("COINLORE AVANT APPEL");
+
+  coinLoreData = await fetchCoinLoreAssets();
+
+  console.log(
+    "COINLORE APRES APPEL",
+    coinLoreData.length
+  );
+} catch (coinLoreError) {
+  console.warn(
+    "CoinLore inaccessible. Utilisation des autres sources secondaires.",
+    coinLoreError
+  );
+}
+
+const coinLoreBySymbol = new Map(
+  coinLoreData
+    .filter((coin) => coin?.symbol)
+    .map((coin) => [
+      String(coin.symbol).toUpperCase(),
+      coin,
+    ])
+);
+
+const coinLoreByName = new Map(
+  coinLoreData
+    .filter((coin) => coin?.name)
+    .map((coin) => [
+      String(coin.name)
+        .toLowerCase()
+        .replace(/[^a-z0-9]/g, ""),
+      coin,
+    ])
+);
+
+console.log(
+  "DIAGNOSTIC PRIX",
+  assets.map((asset) => {
+    const nameKey = String(
+      asset.name || asset.id || ""
+    )
+      .toLowerCase()
+      .replace(/[^a-z0-9]/g, "");
+
+    return {
+      id: asset.id,
+      symbol: asset.symbol,
+      name: asset.name,
+      coinLoreMatch:
+        coinLoreByName.get(nameKey)?.name || null,
+      coinLorePrice:
+        coinLoreByName.get(nameKey)?.price_usd || null,
+    };
+  })
+);    
 
         const coinMap = new Map(
           data.map((coin) => [
@@ -1828,13 +1880,50 @@ export default function App() {
 
         const updatedAssets = await Promise.all(
           assets.map(async (asset) => {
-            const coinData = coinMap.get(asset.id);
+        
+const coinData = coinMap.get(String(asset.id || "").trim().toLowerCase());
+   
+            
 
-            let currentPrice =
-              coinData?.currentPrice !== null &&
-              coinData?.currentPrice !== undefined
-                ? coinData.currentPrice
-                : asset.currentPrice;
+if (String(asset.id).toLowerCase().includes("grass")) {
+
+  console.log("DIAGNOSTIC COINGECKO", {
+    assetId: asset.id,
+    coinFound: Boolean(coinData),
+    price: coinData?.currentPrice ?? null,
+    availableIds: [...coinMap.keys()],
+  });
+}
+
+            const assetSymbol = String(
+  coinData?.symbol ||
+  asset.symbol ||
+  ""
+).toUpperCase();
+
+const assetNameKey = String(
+  asset.name ||
+  asset.id ||
+  ""
+)
+  .toLowerCase()
+  .replace(/[^a-z0-9]/g, "");
+
+const coinLoreCoin =
+  (assetSymbol
+    ? coinLoreBySymbol.get(assetSymbol)
+    : null) ||
+  (assetNameKey
+    ? coinLoreByName.get(assetNameKey)
+    : null);
+
+           let currentPrice =
+  coinData?.currentPrice !== null &&
+  coinData?.currentPrice !== undefined
+    ? coinData.currentPrice
+    : Number(coinLoreCoin?.price_usd) > 0
+      ? Number(coinLoreCoin.price_usd)
+      : asset.currentPrice;
 
             let priceChange24h =
               coinData?.priceChange24h !== null &&
@@ -1843,10 +1932,10 @@ export default function App() {
                 : asset.priceChange24h;
 
             if (
-              (!coinData ||
-                coinData.currentPrice === null) &&
-              asset.contractAddress
-            ) {
+  (!Number.isFinite(Number(currentPrice)) ||
+    Number(currentPrice) <= 0) &&
+  asset.contractAddress
+) {
               try {
                 const dexResponse = await fetch(
                   `https://api.dexscreener.com/latest/dex/tokens/${asset.contractAddress}`
@@ -6202,6 +6291,8 @@ investedAllocation.rows.find(
     ? "Vente"
     : movement.movement_type === "reload"
     ? "Rechargement"
+    : movement.movement_type === "adjustment"
+    ? "Régularisation du solde réel"
     : movement.reserveDirection === "in"
     ? `Transfert reçu${
         movement.source_crypto
