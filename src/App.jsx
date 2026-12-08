@@ -1,6 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { supabase } from "./supabase";
 import ldLogo from "./assets/ld-logo.png";
+import {
+  positionAfterPurchase,
+  positionAfterSale,
+  realizedGain,
+} from "./engines/portfolioMath.js";
+import { computeAllocation } from "./engines/allocation.js";
 
 const TEST_MODE_ENABLED = true;
 
@@ -948,6 +954,10 @@ export default function App() {
 
   const [investedCapitalUSD, setInvestedCapitalUSD] =
     useState(0);
+    const [isDashboardReady, setIsDashboardReady] =
+  useState(false);
+  const [areInitialPricesLoaded, setAreInitialPricesLoaded] =
+  useState(false);
 
      async function loadInvestedCapital() {
     const {
@@ -1024,11 +1034,21 @@ export default function App() {
         externalFundingUSD
     );
   }
-      useEffect(() => {
-    loadAssets();
-    loadRealizedGains();
-    loadInvestedCapital();
-  }, []);
+   useEffect(() => {
+  async function initializeDashboard() {
+    setIsDashboardReady(false);
+
+    await Promise.all([
+      loadAssets(),
+      loadRealizedGains(),
+      loadInvestedCapital(),
+    ]);
+
+    setIsDashboardReady(true);
+  }
+
+  initializeDashboard();
+}, []);
 
 
   async function loadAssets() {
@@ -1197,6 +1217,7 @@ export default function App() {
         "id, portfolio_id, crypto, quantity, unit_price, average_price_before, created_at"
       )
       .eq("type", "sale")
+      .eq("is_test", false)
       .order("created_at", { ascending: false });
 
     if (error) {
@@ -1454,7 +1475,7 @@ export default function App() {
       );
 
       const gain =
-        (salePrice - averagePriceBefore) * quantity;
+       realizedGain({ salePrice, averagePriceBefore, quantity }); 
 
       return {
         ...transaction,
@@ -1709,7 +1730,7 @@ export default function App() {
     async function fetchFX() {
       try {
         const response = await fetch(
-          "https://api.exchangerate.host/latest?base=USD&symbols=EUR"
+          "https://api.frankfurter.dev/v2/rate/usd/eur"
         );
 
         if (!response.ok) {
@@ -1717,7 +1738,7 @@ export default function App() {
         }
 
         const data = await response.json();
-        const rate = Number(data?.rates?.EUR);
+        const rate = Number(data?.rate);
 
         if (rate > 0) {
           setUsdToEur(rate);
@@ -1921,6 +1942,7 @@ export default function App() {
             })
           );
         }
+        setAreInitialPricesLoaded(true);
       } catch (error) {
         console.error("Erreur prix crypto :", error);
       }
@@ -2265,6 +2287,7 @@ export default function App() {
 
       await loadAssets();
       await loadRealizedGains();
+await loadInvestedCapital();
     } catch (error) {
       console.error(
         "Erreur ajout / mise à jour :",
@@ -2388,10 +2411,12 @@ export default function App() {
           quantityBefore + quantity;
 
         const averagePriceAfter =
-          (quantityBefore *
-            averagePriceBefore +
-            quantity * unitPrice) /
-          quantityAfter;
+                 positionAfterPurchase({
+            quantityBefore,
+            averagePriceBefore,
+            quantity,
+            unitPrice,
+          }).averagePriceAfter;
 
         const purchaseAmount =
           quantity * unitPrice;
@@ -2567,7 +2592,7 @@ export default function App() {
             ? averagePriceBefore
             : 0;
 
-        if (quantityAfter === 0) {
+        if (quantityAfter <= 1e-9) {
           const confirmed =
             window.confirm(
               `Cette vente clôture entièrement ${editingAsset.name}. La position sera retirée du portefeuille, mais son historique et ses gains réalisés seront conservés. Continuer ?`
@@ -2643,6 +2668,7 @@ export default function App() {
 
       await loadAssets();
       await loadRealizedGains();
+await loadInvestedCapital();
     } catch (error) {
       console.error(
         "Erreur transaction :",
@@ -2811,6 +2837,7 @@ export default function App() {
 
       await loadAssets();
       await loadRealizedGains();
+await loadInvestedCapital();
     } catch (error) {
       console.error(
         "Erreur annulation transaction :",
@@ -2826,6 +2853,59 @@ export default function App() {
       setUndoingTransactionId(null);
     }
   }
+async function convertTestToReal(asset) {
+  if (!asset?.isTest) {
+    return;
+  }
+
+  const confirmed = window.confirm(
+    `Passer ${asset.name} en position réelle ? Elle sera comptée dans les graphiques, le montant investi et les gains réalisés.`
+  );
+
+  if (!confirmed) {
+    return;
+  }
+
+  try {
+    const { error: portfolioError } = await supabase
+      .from("portfolios")
+      .update({ is_test: false })
+      .eq("id", asset.dbId);
+
+    if (portfolioError) {
+      throw portfolioError;
+    }
+
+    const { error: transactionsError } = await supabase
+      .from("portfolio_transactions")
+      .update({ is_test: false })
+      .eq("portfolio_id", asset.dbId);
+
+    if (transactionsError) {
+      await supabase
+        .from("portfolios")
+        .update({ is_test: true })
+        .eq("id", asset.dbId);
+
+      throw transactionsError;
+    }
+
+    setMessage(`${asset.name} est maintenant une position réelle.`);
+
+    await loadAssets();
+    await loadRealizedGains();
+    await loadInvestedCapital();
+  } catch (error) {
+    console.error("Erreur passage en position réelle :", error);
+
+    setMessage(
+      `Impossible de passer en position réelle : ${
+        error?.message || "erreur inconnue"
+      }`
+    );
+  }
+}
+
 async function deleteAsset(asset) {
   if (Number(asset.quantity || 0) <= 0) {
     setMessage(
@@ -2834,6 +2914,7 @@ async function deleteAsset(asset) {
 
     await loadAssets();
     await loadRealizedGains();
+await loadInvestedCapital();
     return;
   }
 
@@ -2873,10 +2954,23 @@ async function deleteAsset(asset) {
         transaction.type === "sale"
     );
 
-    if (hasSale && !asset.isTest) {
+       if (hasSale && !asset.isTest) {
+      const { error: closeError } = await supabase
+        .from("portfolios")
+        .update({ quantite: 0, prix_achat: 0 })
+        .eq("id", asset.dbId);
+
+      if (closeError) {
+        throw closeError;
+      }
+
       setMessage(
-        `${asset.name} possède un historique de vente. La position n'a pas été supprimée afin de protéger les gains réalisés et les réserves USDC.`
+        `${asset.name} a été clôturé. Son historique, ses gains réalisés et ses réserves USDC sont conservés.`
       );
+
+      await loadAssets();
+      await loadRealizedGains();
+      await loadInvestedCapital();
       return;
     }
 
@@ -2925,6 +3019,7 @@ async function deleteAsset(asset) {
 
     await loadAssets();
     await loadRealizedGains();
+await loadInvestedCapital();
     await loadInvestedCapital();
   } catch (error) {
     console.error(
@@ -2953,8 +3048,20 @@ const availableUsdcTotal = useMemo(() => {
   );
 }, [availableUsdcByToken]);
 
+const realAssets = assets.filter((asset) => !asset.isTest);
+
+const positionsCostUSD = realAssets.reduce(
+  (total, asset) => total + asset.quantity * asset.buyPrice,
+  0
+);
+
+const positionsValueUSD = realAssets.reduce(
+  (total, asset) => total + asset.quantity * asset.currentPrice,
+  0
+);
+
 const totals = useMemo(() => {
-  const cryptoValueUSD = assets.reduce(
+ const cryptoValueUSD = realAssets.reduce(
     (total, asset) =>
       total +
       asset.quantity *
@@ -2998,7 +3105,21 @@ const globalPerformance =
     : 0;
         
 
-   const usdcReserveDetails = useMemo(() => {
+   const investedAllocation = computeAllocation(
+  realAssets.map((asset) => ({
+    id: asset.dbId,
+    value: asset.quantity * asset.buyPrice,
+  }))
+);
+
+const currentAllocation = computeAllocation(
+  realAssets.map((asset) => ({
+    id: asset.dbId,
+    value: asset.quantity * asset.currentPrice,
+  }))
+);
+
+const usdcReserveDetails = useMemo(() => {
     return Object.values(availableUsdcByToken)
       .map((reserve) => {
         const portfolioId = reserve?.portfolioId;
@@ -3298,13 +3419,9 @@ const globalPerformance =
                   : "#fb7185",
             }}
           >
-            {globalPerformance >= 0
-              ? "+"
-              : ""}
-            {globalPerformance.toFixed(
-              2
-            )}{" "}
-            %
+            {isDashboardReady && areInitialPricesLoaded
+  ? `${globalPerformance >= 0 ? "+" : ""}${globalPerformance.toFixed(2)} %`
+  : "—"}
           </strong>
 
           <span
@@ -4027,7 +4144,7 @@ const globalPerformance =
                     style={
                       styles.cryptoCard
                     }
-                    className="ld-crypto-card"
+                   className="ld-crypto-card" data-test={asset.isTest ? "true" : "false"}
                   >
                     <div
                       style={
@@ -4687,20 +4804,31 @@ const globalPerformance =
                         Historique
                       </button>
 
-                      <button
-                        type="button"
-                        style={
-                          styles.deleteButton
-                        }
-                        className="ld-card-action ld-card-action--delete"
-                        onClick={() =>
-                          deleteAsset(
-                            asset
-                          )
-                        }
-                      >
-                        Supprimer
-                      </button>
+                     {asset.isTest && (
+  <button
+    type="button"
+    style={styles.historyButton}
+    className="ld-card-action ld-card-action--history"
+    onClick={() => convertTestToReal(asset)}
+  >
+    Passer en réel
+  </button>
+)}
+
+<button
+  type="button"
+  style={
+    styles.deleteButton
+  }
+  className="ld-card-action ld-card-action--delete"
+  onClick={() =>
+    deleteAsset(
+      asset
+    )
+  }
+>
+  Supprimer
+</button>
                     </div>
                   </article>
                 );
@@ -4930,18 +5058,16 @@ const globalPerformance =
                     padding: "0 4px",
                   }}
                 >
-                  {[...assets]
+                  {[...realAssets]
                     .map((asset) => {
                       const value =
                         Number(asset.quantity || 0) *
                         Number(asset.buyPrice || 0);
 
                       const percentage =
-                        totals.totalInvestedUSD > 0
-                          ? (value /
-                              totals.totalInvestedUSD) *
-                            100
-                          : 0;
+investedAllocation.rows.find(
+  (row) => row.id === asset.dbId
+)?.percentage ?? 0;
 
                       return {
                         ...asset,
@@ -5282,7 +5408,7 @@ const globalPerformance =
                     padding: "0 4px",
                   }}
                 >
-                  {[...assets]
+                  {[...realAssets]
                     .map((asset) => {
                       const value =
                         Number(asset.quantity || 0) *
@@ -5291,11 +5417,11 @@ const globalPerformance =
                         );
 
                       const percentage =
-                        totals.totalValueUSD > 0
-                          ? (value /
-                              totals.totalValueUSD) *
-                            100
-                          : 0;
+                      positionsValueUSD > 0
+  ? (value /
+      positionsValueUSD) *
+    100
+  : 0;  
 
                       return {
                         ...asset,
@@ -7938,6 +8064,8 @@ const responsiveCss = `
   button:hover { filter: brightness(1.08); }
   button:active { transform: translateY(1px); }
   .ld-strategy-label-mobile { display: none; }
+  .ld-crypto-card[data-test="true"] { border: 1px dashed rgba(241,201,76,.85) !important; }
+  .ld-crypto-card[data-test="true"]::before { content: "POSITION DE TEST"; display: block; margin-bottom: 8px; color: #f1c94c; font-size: 11px; font-weight: 900; letter-spacing: .8px; }
   .ld-header-tagline {
     margin: 0;
     color: #efd08a;
