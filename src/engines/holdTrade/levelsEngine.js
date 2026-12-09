@@ -58,9 +58,18 @@ const LEVEL_BANDS = [
   [0.28, 0.4],
 ];
 const MIN_HISTORY_DAYS = 20;
-// Niveaux majeurs
+// Tableau Rachat / Vente : niveaux TECHNIQUES, bougies journalières,
+// 6 derniers mois seulement (le terrain des semaines à venir)
+const TECH_DAYS = 180;
+const TECH_MIN_GAP = 0.07; // 7 % minimum entre deux cases du tableau
+// Niveaux majeurs : bougies HEBDOMADAIRES, tout l'historique disponible
 const MAJOR_FIRST_MIN_GAP = 0.03; // 3 % minimum entre le prix et le 1er niveau
-const BETWEEN_LEVELS_MIN_GAP = 0.06; // 6 % minimum entre deux niveaux
+const BETWEEN_LEVELS_MIN_GAP = 0.08; // 8 % minimum entre deux niveaux majeurs
+// Étoile : un palier du tableau à moins de 3 % d'un niveau majeur
+// = même palier trouvé sur les 2 mesures (niveau plus solide)
+const STAR_TOLERANCE = 0.03;
+const SPARK_DAYS = 30; // mini graphique court terme : 30 derniers jours
+const SPARK_WEEKS = 26; // mini graphique long terme : 26 dernières semaines
 const CLUSTER_TOLERANCE = 0.03; // prix à moins de 3 % = même niveau
 const YEAR_DAYS = 365;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -119,7 +128,16 @@ export function computeLevels({
     ? 0
     : Math.abs(ref - lastClose) / lastClose;
   const volatility = Math.max(usualVolatility, todayMove / 3);
-  const trend = detectTrend(closes, ref);
+  // Tendance court terme (jours) et long terme (semaines)
+  const trend = detectTrend(closes, ref, 20, 50);
+  const points = parsePoints(history);
+  const weekly = toWeekly(points);
+  const weeklyCloses = weekly.map((w) => w.close);
+  const trendLong =
+    weeklyCloses.length >= 20 ? detectTrend(weeklyCloses, ref, 20, 50) : "neutre";
+
+  // Niveaux techniques : seulement les 6 derniers mois
+  const techCloses = closes.slice(-TECH_DAYS);
 
   // Place dans chaque fourchette : selon la nervosité de la crypto
   // (1,5 %/jour ou moins = début, 6 %/jour ou plus = fin). Après un choc
@@ -131,13 +149,13 @@ export function computeLevels({
   const buyPosition = clamp(basePosition + (trend === "baisse" ? 0.25 : 0), 0, 1);
   const sellPosition = clamp(basePosition + (trend === "hausse" ? 0.25 : 0), 0, 1);
 
-  const swingLows = findSwings(closes, "low").filter((p) => p < ref);
-  const swingHighs = findSwings(closes, "high").filter((p) => p > ref);
+  const swingLows = findSwings(techCloses, "low").filter((p) => p < ref);
+  const swingHighs = findSwings(techCloses, "high").filter((p) => p > ref);
 
   // Zones de liquidité (chasse aux stops) : pas affichées, mais elles
   // servent de points d'ancrage pour les paliers quand elles tombent
   // dans une fourchette.
-  const liquidity = findLiquidityZones(closes, ref, price, volatility);
+  const liquidity = findLiquidityZones(techCloses, ref, price, volatility);
 
   const buyPrices = pickBandLevels({
     from: ref,
@@ -158,10 +176,11 @@ export function computeLevels({
     ],
   });
 
-  // --- Niveaux majeurs du marché (vue d'ensemble) ---
-  const points = parsePoints(history);
-  const floors = clusterPivots(findPivots(points, "low"), "low");
-  const ceilings = clusterPivots(findPivots(points, "high"), "high");
+  // --- Niveaux majeurs du marché (vue d'ensemble, bougies hebdomadaires) ---
+  // Un plancher (ou plafond) de semaine : le plus bas (ou plus haut) des
+  // 3 semaines avant et des 3 semaines après.
+  const floors = clusterPivots(findPivots(weekly, "low", 3), "low");
+  const ceilings = clusterPivots(findPivots(weekly, "high", 3), "high");
   const { yearLow, yearHigh } = yearExtremes(points);
 
   const describeMajor = (pick) => ({
@@ -205,24 +224,54 @@ export function computeLevels({
   const buyLabels = ["moyen", "bon", "meilleur"];
   const sellLabels = ["premier", "deuxième", "troisième"];
 
+  // Étoile : le palier du tableau tombe sur un vrai niveau majeur
+  // (les estimations / projections ne comptent pas)
+  const realMajors = [...majorLevels.below, ...majorLevels.above].filter(
+    (m) => !m.isEstimate
+  );
+  const isClose = (a, b) => Math.abs(a - b) / b <= STAR_TOLERANCE;
+  const hasStar = (p) => realMajors.some((m) => isClose(p, m.price));
+
   const buyLevels = buyPrices.map((p, i) => ({
     label: buyLabels[i],
     price: round(p),
     distancePercent: round(((p - price) / price) * 100, 1),
     reached: price <= p,
+    star: hasStar(p),
   }));
   const sellLevels = sellPrices.map((p, i) => ({
     label: sellLabels[i],
     price: round(p),
     distancePercent: round(((p - price) / price) * 100, 1),
     reached: price >= p,
+    star: hasStar(p),
   }));
 
+  // Les niveaux majeurs qui correspondent à un palier du tableau ont
+  // aussi leur étoile
+  const tablePrices = [...buyPrices, ...sellPrices];
+  ["below", "above"].forEach((side) => {
+    majorLevels[side] = majorLevels[side].map((m) => ({
+      ...m,
+      star: !m.isEstimate && tablePrices.some((p) => isClose(p, m.price)),
+    }));
+  });
+
+  // Données des mini graphiques de tendance
+  const sparkShort = closes.slice(-SPARK_DAYS).map((v) => round(v));
+  const sparkLong = weeklyCloses.slice(-SPARK_WEEKS).map((v) => round(v));
 
   return {
     status: "ok",
     stormMode: Boolean(stormMode),
-    trend,
+    trend, // tendance court terme (bougies journalières)
+    trendLong, // tendance long terme (bougies hebdomadaires)
+    sparkShort, // prix des 30 derniers jours (mini graphique)
+    sparkLong, // prix des 26 dernières semaines (mini graphique)
+    measures: {
+      table: "bougies journalières, 6 derniers mois",
+      major: "bougies hebdomadaires, tout l'historique",
+    },
     volatilityPercent: round(volatility * 100, 1),
     usualVolatilityPercent: round(usualVolatility * 100, 2),
     referencePrice: round(ref),
@@ -319,6 +368,31 @@ function sanitizePoints(points) {
       low: p.low < bottom / WICK_LIMIT ? bottom : Math.min(p.close, p.low),
     };
   });
+}
+
+// ------------------------------------------------------------
+// Bougies hebdomadaires : on regroupe les jours par semaine
+// (plus haut, plus bas et dernier prix de la semaine).
+// Sans dates, on regroupe simplement par paquets de 7 jours.
+// ------------------------------------------------------------
+const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
+
+function toWeekly(points) {
+  const weeks = [];
+  const hasDates = points.length > 0 && points.every((p) => p.t !== null);
+  points.forEach((p, i) => {
+    const key = hasDates ? Math.floor(p.t / WEEK_MS) : Math.floor(i / 7);
+    const last = weeks[weeks.length - 1];
+    if (last && last.key === key) {
+      last.close = p.close;
+      last.t = p.t;
+      last.high = Math.max(last.high, p.high);
+      last.low = Math.min(last.low, p.low);
+    } else {
+      weeks.push({ key, t: p.t, close: p.close, high: p.high, low: p.low });
+    }
+  });
+  return weeks;
 }
 
 function median(values) {
@@ -732,13 +806,22 @@ function pickBandLevels({ from, direction, position, anchors }) {
         const gap = Math.abs(a - from) / from;
         return gap >= low && gap <= high;
       })
-      // au moins 4 % d'écart avec le palier précédent
+      // au moins 7 % d'écart avec le palier précédent
       .filter(
-        (a) => previous === undefined || Math.abs(a - previous) / from >= 0.04
+        (a) => previous === undefined || Math.abs(a - previous) / from >= TECH_MIN_GAP
       )
       .sort((a, b) => Math.abs(a - target) - Math.abs(b - target))[0];
 
-    levels.push(candidate ?? target);
+    let level = candidate ?? target;
+    // Sans ancrage, la cible elle-même doit aussi garder 7 % d'écart
+    if (
+      candidate === undefined &&
+      previous !== undefined &&
+      Math.abs(level - previous) / from < TECH_MIN_GAP
+    ) {
+      level = previous + direction * from * TECH_MIN_GAP;
+    }
+    levels.push(level);
   });
 
   return levels;
@@ -771,12 +854,15 @@ function dailyVolatility(closes, days) {
   return sorted.length % 2 ? sorted[m] : (sorted[m - 1] + sorted[m]) / 2;
 }
 
-// Compare le prix aux moyennes des 20 et 50 derniers jours.
-function detectTrend(closes, price) {
-  const avg20 = average(closes.slice(-20));
-  const avg50 = average(closes.slice(-50));
-  if (price > avg20 && avg20 > avg50) return "hausse";
-  if (price < avg20 && avg20 < avg50) return "baisse";
+// Compare le prix à sa moyenne récente et à sa moyenne plus longue
+// (20 et 50 jours pour le court terme, 20 et 50 semaines pour le long terme).
+// Prix au-dessus d'une moyenne qui monte = hausse ; l'inverse = baisse ;
+// sinon le marché hésite = neutre.
+function detectTrend(closes, price, short = 20, long = 50) {
+  const avgShort = average(closes.slice(-short));
+  const avgLong = average(closes.slice(-long));
+  if (price > avgShort && avgShort > avgLong) return "hausse";
+  if (price < avgShort && avgShort < avgLong) return "baisse";
   return "neutre";
 }
 
@@ -790,6 +876,10 @@ function emptyResult(status, reason) {
     status,
     stormMode: false,
     trend: null,
+    trendLong: null,
+    sparkShort: [],
+    sparkLong: [],
+    measures: null,
     volatilityPercent: null,
     usualVolatilityPercent: null,
     referencePrice: null,
@@ -900,6 +990,10 @@ export function computeProvisionalLevels({
     provisional: true,
     stormMode: false,
     trend,
+    trendLong: "neutre",
+    sparkShort: [],
+    sparkLong: [],
+    measures: null,
     volatilityPercent: round(volatility * 100, 1),
     usualVolatilityPercent: round(volatility * 100, 2),
     referencePrice: round(ref),

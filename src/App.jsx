@@ -5189,172 +5189,9 @@ const usdcReserveDetails = useMemo(() => {
                       style={styles.strategyBox}
                       className="ld-strategy-box"
                     >
-                      <div
-                        style={styles.strategyTopRow}
-                        className="ld-strategy-top-row"
-                      >
-                        <div
-                          style={{
-                            ...styles.strategyControls,
-                            justifyContent: "flex-start",
-                          }}
-                          className="ld-strategy-controls"
-                        >
-                          <button
-                            type="button"
-                            className="ld-strategy-choice"
-                            style={{
-                              ...styles.strategyChoice,
-                              ...(strategyModes[
-                                String(asset.dbId)
-                              ] === "hold"
-                                ? styles.strategyChoiceActive
-                                : {}),
-                            }}
-                            onClick={() =>
-                              changeStrategyMode(
-                                asset,
-                                "hold"
-                              )
-                            }
-                          >
-                            <span
-                              className="ld-strategy-checkbox"
-                              style={{
-                                ...styles.strategyCheckbox,
-                                ...(strategyModes[
-                                  String(asset.dbId)
-                                ] === "hold"
-                                  ? styles.strategyCheckboxActive
-                                  : {}),
-                              }}
-                            >
-                              {strategyModes[
-                                String(asset.dbId)
-                              ] === "hold"
-                                ? "✓"
-                                : ""}
-                            </span>
-
-                            <span
-                              className="ld-strategy-choice-text"
-                              style={styles.strategyChoiceText}
-                            >
-                              <strong>
-                                Conserver
-                              </strong>
-
-
-                            </span>
-                          </button>
-
-                          <button
-                            type="button"
-                            className="ld-strategy-choice"
-                            style={{
-                              ...styles.strategyChoice,
-                              ...(strategyModes[
-                                String(asset.dbId)
-                              ] === "trade"
-                                ? styles.strategyChoiceActive
-                                : {}),
-                            }}
-                            onClick={() =>
-                              changeStrategyMode(
-                                asset,
-                                "trade"
-                              )
-                            }
-                          >
-                            <span
-                              className="ld-strategy-checkbox"
-                              style={{
-                                ...styles.strategyCheckbox,
-                                ...(strategyModes[
-                                  String(asset.dbId)
-                                ] === "trade"
-                                  ? styles.strategyCheckboxActive
-                                  : {}),
-                              }}
-                            >
-                              {strategyModes[
-                                String(asset.dbId)
-                              ] === "trade"
-                                ? "✓"
-                                : ""}
-                            </span>
-
-                            <span
-                              className="ld-strategy-choice-text"
-                              style={styles.strategyChoiceText}
-                            >
-                              <strong>
-                                Trader
-                              </strong>
-
-                              
-                            </span>
-                          </button>
-                        </div>
-
-                        {(() => {
-                          const auto =
-                            autoLevelsByAsset[String(asset.dbId)];
-
-                          if (!auto || auto.status !== "ok") {
-                            return <span />;
-                          }
-
-                          const trendColor =
-                            auto.trend === "hausse"
-                              ? "#4ade80"
-                              : auto.trend === "baisse"
-                              ? "#fb7185"
-                              : "#cfd8d2";
-
-                          return (
-                            <span style={styles.compactBadges}>
-                              {auto.provisional && (
-                                <span
-                                  style={{
-                                    ...styles.autoTrendBadge,
-                                    color: "#8fb3ff",
-                                    borderColor: "#8fb3ff",
-                                  }}
-                                >
-                                  Provisoire
-                                </span>
-                              )}
-
-                              {auto.stormMode && (
-                                <span
-                                  style={{
-                                    ...styles.autoTrendBadge,
-                                    color: "#f1c75b",
-                                    borderColor: "#f1c75b",
-                                  }}
-                                >
-                                  ⚠ Extrême
-                                </span>
-                              )}
-
-                              <span
-                                style={{
-                                  ...styles.autoTrendBadge,
-                                  color: trendColor,
-                                  borderColor: trendColor,
-                                }}
-                              >
-                                {auto.trend === "hausse"
-                                  ? "▲ Hausse"
-                                  : auto.trend === "baisse"
-                                  ? "▼ Baisse"
-                                  : "● Neutre"}
-                              </span>
-                            </span>
-                          );
-                        })()}
-                      </div>
+                      {/* (Boutons Conserver / Trader retirés de la carte :
+                          sans effet tant que Radar X n'est pas branché.
+                          Le mode reste enregistré pour plus tard.) */}
 
                       {(() => {
                         const auto =
@@ -5384,20 +5221,6 @@ const usdcReserveDetails = useMemo(() => {
                           );
                         }
 
-                        const trendColor =
-                          auto.trend === "hausse"
-                            ? "#4ade80"
-                            : auto.trend === "baisse"
-                            ? "#fb7185"
-                            : "#cfd8d2";
-
-                        const trendText =
-                          auto.trend === "hausse"
-                            ? "▲ Hausse"
-                            : auto.trend === "baisse"
-                            ? "▼ Baisse"
-                            : "● Neutre";
-
                         const rows = [
                           {
                             key: "moyen",
@@ -5422,37 +5245,258 @@ const usdcReserveDetails = useMemo(() => {
                           },
                         ];
 
-                        const cell = (level, isLiquidity = false) => (
+                        // Badge de tendance avec son mini graphique
+                        // (court terme = jours, long terme = semaines)
+                        const trendBadge = (trend, spark, period) => {
+                          const color =
+                            trend === "hausse"
+                              ? "#4ade80"
+                              : trend === "baisse"
+                              ? "#fb7185"
+                              : "#9aa69f";
+                          const word =
+                            trend === "hausse"
+                              ? "haussier"
+                              : trend === "baisse"
+                              ? "baissier"
+                              : "neutre";
+                          const arrow =
+                            trend === "hausse" ? "▲" : trend === "baisse" ? "▼" : "●";
+                          const values = (spark || []).filter((v) => Number.isFinite(v));
+                          let line = null;
+                          if (values.length >= 2) {
+                            const min = Math.min(...values);
+                            const max = Math.max(...values);
+                            const span = max - min || 1;
+                            const points = values
+                              .map((v, i) => {
+                                const x = 1 + (i * 40) / (values.length - 1);
+                                const y = 13 - ((v - min) / span) * 12;
+                                return `${x.toFixed(1)},${y.toFixed(1)}`;
+                              })
+                              .join(" ");
+                            line = (
+                              <svg width="42" height="14" viewBox="0 0 42 14" aria-hidden="true">
+                                <polyline points={points} fill="none" stroke={color} strokeWidth="1.6" />
+                              </svg>
+                            );
+                          }
+                          return (
+                            <span
+                              style={{
+                                ...styles.autoTrendBadge,
+                                color,
+                                borderColor: color,
+                                display: "inline-flex",
+                                alignItems: "center",
+                                gap: 6,
+                              }}
+                              title={`Tendance ${period} terme`}
+                            >
+                              {line}
+                              {arrow} {period === "court" ? "Court" : "Long"} terme {word}
+                            </span>
+                          );
+                        };
+
+                        const star = (
+                          <span style={{ color: "#f5a623", marginLeft: 3 }}>★</span>
+                        );
+
+                        const percentText = (level) =>
+                          `${level.distancePercent > 0 ? "+" : ""}${String(
+                            level.distancePercent
+                          ).replace(".", ",")} %`;
+
+                        const cell = (level) => (
                           <strong
                             style={{
                               ...styles.autoLevelCell,
-                              ...(isLiquidity
-                                ? styles.autoLiquidityCell
-                                : {}),
+                              padding: "4px 3px",
+                              whiteSpace: "normal",
                               ...(level?.reached || level?.near
                                 ? styles.autoLevelCellReached
                                 : {}),
                             }}
                             title={
                               level
-                                ? `${level.distancePercent > 0 ? "+" : ""}${level.distancePercent} % du prix actuel${
-                                    level.strength
-                                      ? ` · zone ${level.strength}`
+                                ? `${percentText(level)} du prix actuel${
+                                    level.star
+                                      ? " · même palier sur les 2 mesures"
                                       : ""
                                   }`
                                 : ""
                             }
                           >
-                            {level
-                              ? formatUSD(level.price, true)
-                              : "—"}
+                            {level ? (
+                              <>
+                                {formatUSD(level.price, true)}
+                                {level.star ? star : null}
+                                <span
+                                  style={{
+                                    color: "#7f8c85",
+                                    fontSize: 10,
+                                    fontWeight: 600,
+                                    marginLeft: 4,
+                                    whiteSpace: "nowrap",
+                                  }}
+                                >
+                                  {percentText(level)}
+                                </span>
+                              </>
+                            ) : (
+                              "—"
+                            )}
                           </strong>
+                        );
+
+                        const above = auto.majorLevels?.above || [];
+                        const below = auto.majorLevels?.below || [];
+                        const anyStar =
+                          [...auto.buyLevels, ...auto.sellLevels].some((l) => l.star) ||
+                          [...above, ...below].some((l) => l.star);
+
+                        const majorCell = (level) => {
+                          return (
+                            <span
+                              style={{
+                                ...styles.majorValue,
+                                display: "block",
+                                textAlign: "center",
+                                padding: "2px 0",
+                                fontSize: 12,
+                                whiteSpace: "normal",
+                                color: "#e6ece8",
+                              }}
+                              title={`${
+                                level.origin === "capitulation estimée"
+                                  ? "niveau estimé (sous le plus bas historique)"
+                                  : level.origin === "projection"
+                                  ? "niveau estimé (au-dessus du plus haut historique)"
+                                  : level.origin
+                              }${
+                                level.date
+                                  ? ` · ${new Date(level.date).toLocaleDateString(
+                                      "fr-FR",
+                                      { month: "short", year: "numeric" }
+                                    )}`
+                                  : ""
+                              }`}
+                            >
+                              {formatUSD(level.price, true)}{" "}
+                              <span style={styles.majorPercent}>
+                                {percentText(level)}
+                              </span>
+                              {level.origin === "capitulation estimée" ? dangerDot : null}
+                              {level.origin === "projection" ? athBadge : null}
+                              {level.star ? star : null}
+                            </span>
+                          );
+                        };
+
+                        const empty = <span />;
+                        // Pastille verte « ATH » : niveau au-dessus du plus haut
+                        // historique (estimé, aucun plafond passé au-dessus)
+                        const athBadge = (
+                          <span
+                            style={{
+                              display: "inline-flex",
+                              alignItems: "center",
+                              justifyContent: "center",
+                              padding: "0 4px",
+                              height: 15,
+                              borderRadius: 4,
+                              background: "#1f9d55",
+                              color: "#fff",
+                              fontSize: 9,
+                              fontWeight: 700,
+                              marginLeft: 5,
+                              verticalAlign: 1,
+                            }}
+                          >
+                            ATH
+                          </span>
+                        );
+                        // Rond rouge « ! » : niveau sous le plus bas historique
+                        // (estimé, aucun plancher passé pour s'appuyer)
+                        const dangerDot = (
+                          <span
+                            style={{
+                              display: "inline-flex",
+                              alignItems: "center",
+                              justifyContent: "center",
+                              width: 15,
+                              height: 15,
+                              borderRadius: "50%",
+                              background: "#e0313f",
+                              color: "#fff",
+                              fontSize: 11,
+                              fontWeight: 700,
+                              marginLeft: 5,
+                              verticalAlign: 1,
+                            }}
+                          >
+                            !
+                          </span>
+                        );
+                        const hasCapitulation = below.some(
+                          (l) => l.origin === "capitulation estimée"
+                        );
+                        const hasProjection = above.some(
+                          (l) => l.origin === "projection"
+                        );
+                        const subTitle = (text) => (
+                          <span style={{ color: "#7f8c85", fontWeight: 600 }}>
+                            {" "}· {text}
+                          </span>
                         );
 
                         return (
                           <div
                             style={styles.strategyLevelsBox}
                           >
+                            {/* En-tête : niveaux techniques + tendance court terme */}
+                            <div
+                              style={{
+                                display: "flex",
+                                justifyContent: "space-between",
+                                alignItems: "center",
+                                flexWrap: "wrap",
+                                gap: 6,
+                                marginBottom: 6,
+                              }}
+                            >
+                              <span style={{ ...styles.majorTitle, marginBottom: 0 }}>
+                                Niveaux techniques
+                                {auto.provisional ? null : subTitle("jour, 6 mois")}
+                              </span>
+                              <span style={{ display: "inline-flex", gap: 6, flexWrap: "wrap" }}>
+                                {auto.provisional && (
+                                  <span
+                                    style={{
+                                      ...styles.autoTrendBadge,
+                                      color: "#8fb3ff",
+                                      borderColor: "#8fb3ff",
+                                    }}
+                                  >
+                                    Provisoire
+                                  </span>
+                                )}
+                                {auto.stormMode && (
+                                  <span
+                                    style={{
+                                      ...styles.autoTrendBadge,
+                                      color: "#f1c75b",
+                                      borderColor: "#f1c75b",
+                                    }}
+                                  >
+                                    ⚠ Extrême
+                                  </span>
+                                )}
+                                {trendBadge(auto.trend, auto.sparkShort, "court")}
+                              </span>
+                            </div>
+
                             <div style={styles.autoLevelsGrid}>
                               <span />
                               <span
@@ -5494,90 +5538,94 @@ const usdcReserveDetails = useMemo(() => {
                               ])}
                             </div>
 
-                            {/* Les 3 prochains niveaux majeurs du marché,
-                                de chaque côté : la vue d'ensemble */}
-                            {(auto.majorLevels?.above?.length > 0 ||
-                              auto.majorLevels?.below?.length > 0) && (
+                            {/* Niveaux majeurs : 2 colonnes, Baisse à gauche,
+                                Hausse à droite */}
+                            {(above.length > 0 || below.length > 0) && (
                               <div style={styles.majorBox}>
-                                <div style={styles.majorTitle}>
-                                  Prochains niveaux majeurs du marché
+                                <div
+                                  style={{
+                                    display: "flex",
+                                    justifyContent: "space-between",
+                                    alignItems: "center",
+                                    flexWrap: "wrap",
+                                    gap: 6,
+                                    marginBottom: 6,
+                                  }}
+                                >
+                                  <span style={{ ...styles.majorTitle, marginBottom: 0 }}>
+                                    Niveaux majeurs
+                                    {subTitle("semaine, tout l’historique")}
+                                  </span>
+                                  {!auto.provisional &&
+                                    trendBadge(auto.trendLong, auto.sparkLong, "long")}
                                 </div>
 
-                                {[
-                                  {
-                                    key: "above",
-                                    label: "▲ Hausse",
-                                    color: "#fda4af",
-                                    levels: auto.majorLevels?.above || [],
-                                  },
-                                  {
-                                    key: "below",
-                                    label: "▼ Baisse",
-                                    color: "#4ade80",
-                                    levels: auto.majorLevels?.below || [],
-                                  },
-                                ].map((side) => (
-                                  <div
-                                    key={side.key}
-                                    style={styles.majorRow}
-                                  >
-                                    <span
-                                      style={{
-                                        ...styles.majorSide,
-                                        color: side.color,
-                                      }}
-                                    >
-                                      {side.label}
-                                    </span>
+                                <div
+                                  style={{
+                                    display: "grid",
+                                    gridTemplateColumns: "minmax(0, 1fr) minmax(0, 1fr)",
+                                    columnGap: 10,
+                                  }}
+                                >
+                                  {(() => {
+                                    const sideLabel = (text, color, border) => (
+                                      <span
+                                        style={{
+                                          ...styles.majorSide,
+                                          display: "block",
+                                          color,
+                                          textAlign: "center",
+                                          padding: "3px 0",
+                                          [border]: "1px solid rgba(78,91,83,.55)",
+                                        }}
+                                      >
+                                        {text}
+                                      </span>
+                                    );
+                                    // Colonne gauche : « Baisse » en haut, puis
+                                    // du plus proche au plus loin en descendant.
+                                    // Colonne droite : du plus loin (en haut) au
+                                    // plus proche, « Hausse » en bas.
+                                    const left = [
+                                      sideLabel("▼ Baisse", "#fb7185", "borderBottom"),
+                                      ...below.map((l) => majorCell(l)),
+                                    ];
+                                    const right = [
+                                      ...[...above].reverse().map((l) => majorCell(l)),
+                                      sideLabel("▲ Hausse", "#4ade80", "borderTop"),
+                                    ];
+                                    const size = Math.max(left.length, right.length);
+                                    while (left.length < size) left.push(empty);
+                                    while (right.length < size) right.unshift(empty);
+                                    return left.flatMap((item, i) => [
+                                      <span key={`major-l-${i}`}>{item}</span>,
+                                      <span key={`major-r-${i}`}>{right[i]}</span>,
+                                    ]);
+                                  })()}
+                                </div>
 
-                                    <span style={styles.majorValues}>
-                                      {side.levels.length === 0
-                                        ? "—"
-                                        : side.levels.map((level) => (
-                                            <span
-                                              key={`${side.key}-${level.price}`}
-                                              style={{
-                                                ...styles.majorValue,
-                                                ...(level.origin ===
-                                                "capitulation estimée"
-                                                  ? { color: "#f1c75b" }
-                                                  : {}),
-                                              }}
-                                              title={`${level.origin}${
-                                                level.date
-                                                  ? ` · ${new Date(
-                                                      level.date
-                                                    ).toLocaleDateString(
-                                                      "fr-FR",
-                                                      {
-                                                        month: "short",
-                                                        year: "numeric",
-                                                      }
-                                                    )}`
-                                                  : ""
-                                              }`}
-                                            >
-                                              {formatUSD(level.price, true)}{" "}
-                                              <span
-                                                style={styles.majorPercent}
-                                              >
-                                                ({level.distancePercent > 0
-                                                  ? "+"
-                                                  : ""}
-                                                {level.distancePercent} %)
-                                                {level.origin ===
-                                                "capitulation estimée"
-                                                  ? " capitulation estimée"
-                                                  : level.origin ===
-                                                    "projection"
-                                                  ? " projection"
-                                                  : ""}
-                                              </span>
-                                            </span>
-                                          ))}
-                                    </span>
+                                {(hasCapitulation || hasProjection) && (
+                                  <div style={{ ...styles.autoLevelsNote, marginTop: 4 }}>
+                                    {hasCapitulation && (
+                                      <>
+                                        {dangerDot} = sous le plus bas historique
+                                      </>
+                                    )}
+                                    {hasCapitulation && hasProjection ? " · " : ""}
+                                    {hasProjection && (
+                                      <>
+                                        {athBadge} = au-dessus du plus haut historique
+                                      </>
+                                    )}
                                   </div>
-                                ))}
+                                )}
+                              </div>
+                            )}
+
+                            {anyStar && (
+                              <div style={{ ...styles.autoLevelsNote, textAlign: "center" }}>
+                                <span style={{ color: "#f5a623" }}>★</span> Même palier
+                                trouvé sur les 2 mesures : niveau plus solide
                               </div>
                             )}
 

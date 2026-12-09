@@ -266,10 +266,12 @@ test("Niveaux majeurs : des prix que le marché a vraiment touchés (hors estima
     });
 });
 
-test("Niveaux majeurs : plus bas et plus haut de 12 mois toujours présents", () => {
+test("Niveaux majeurs : le plus bas de 12 mois apparaît quand il fait partie des 3 prochains", () => {
   const r = computeLevels({ history: fakeEthereum(), currentPrice: 1414.65, referencePrice: 1414.65 });
   assert.ok(r.majorLevels.below.some((l) => l.origin === "plus bas 12 mois"));
-  assert.ok(r.majorLevels.above.some((l) => l.origin === "plus haut 12 mois"));
+  // Le plus haut de 12 mois est plus loin que 3 vrais murs : pas affiché,
+  // mais toujours connu (surveillé pour les alertes)
+  assert.ok(r.yearHigh && r.yearHigh.price > r.majorLevels.above[2].price);
 });
 
 test("Crypto à son plus bas historique (comme Syrup) : capitulation estimée", () => {
@@ -286,12 +288,12 @@ test("Crypto à son plus bas historique (comme Syrup) : capitulation estimée", 
   r.majorLevels.below.forEach((l) => assert.ok(l.price > 0 && l.price < 0.29));
 });
 
-test("Niveaux majeurs : 6 % minimum entre deux niveaux", () => {
+test("Niveaux majeurs : 8 % minimum entre deux niveaux", () => {
   const r = computeLevels({ history: fakeEthereum(), currentPrice: 1414.65, referencePrice: 1414.65 });
   [r.majorLevels.below, r.majorLevels.above].forEach((levels) => {
     for (let i = 1; i < levels.length; i += 1) {
       const gap = Math.abs(levels[i].price - levels[i - 1].price) / levels[i - 1].price;
-      assert.ok(gap >= 0.06 - 1e-9);
+      assert.ok(gap >= 0.08 - 1e-9);
     }
   });
 });
@@ -299,4 +301,52 @@ test("Niveaux majeurs : 6 % minimum entre deux niveaux", () => {
 test("Après un krach sous le plus bas de l'année, cet ancien plancher devient une résistance", () => {
   const r = computeLevels({ history: fakeEthereum(), currentPrice: 600, referencePrice: 600, trustedPrice: true });
   assert.ok(r.majorLevels.above.some((l) => l.origin.startsWith("ancien")));
+});
+
+// ------------------------------------------------------------
+// NOUVELLES RÈGLES (8 décembre 2026) : deux mesures, étoiles, tendances
+// ------------------------------------------------------------
+
+test("Tableau Rachat / Vente : au moins 7 % entre deux cases", () => {
+  const cases = [fakeEthereum(), makeHistory(100, 100), makeHistory(2470, 1420)];
+  cases.forEach((history) => {
+    const last = history[history.length - 1];
+    const price = Array.isArray(last) ? last[1] : last;
+    const r = computeLevels({ history, currentPrice: price, referencePrice: price });
+    [r.buyLevels, r.sellLevels].forEach((levels) => {
+      for (let i = 1; i < levels.length; i += 1) {
+        const gap = Math.abs(levels[i].distancePercent - levels[i - 1].distancePercent);
+        assert.ok(gap >= 7 - 0.2, `écart ${gap} %`);
+      }
+    });
+  });
+});
+
+test("Étoile : seulement quand un palier du tableau est à moins de 3 % d'un vrai niveau majeur", () => {
+  const r = computeLevels({ history: fakeEthereum(), currentPrice: 1414.65, referencePrice: 1414.65 });
+  const majors = [...r.majorLevels.below, ...r.majorLevels.above].filter((m) => !m.isEstimate);
+  [...r.buyLevels, ...r.sellLevels].forEach((l) => {
+    const close = majors.some((m) => Math.abs(l.price - m.price) / m.price <= 0.03);
+    assert.equal(l.star, close);
+  });
+  // Les estimations n'ont jamais d'étoile
+  [...r.majorLevels.below, ...r.majorLevels.above]
+    .filter((m) => m.isEstimate)
+    .forEach((m) => assert.equal(m.star, false));
+});
+
+test("Deux tendances : court terme (jours) et long terme (semaines)", () => {
+  const r = computeLevels({ history: fakeEthereum(), currentPrice: 1414.65, referencePrice: 1414.65 });
+  assert.ok(["hausse", "baisse", "neutre"].includes(r.trend));
+  assert.ok(["hausse", "baisse", "neutre"].includes(r.trendLong));
+  assert.equal(r.sparkShort.length, 30);
+  assert.equal(r.sparkLong.length, 26);
+  assert.ok(r.measures.table.includes("journalières"));
+  assert.ok(r.measures.major.includes("hebdomadaires"));
+});
+
+test("Historique trop court pour le long terme : tendance longue neutre", () => {
+  const history = makeHistory(100, 80, 60);
+  const r = computeLevels({ history, currentPrice: 80 });
+  assert.equal(r.trendLong, "neutre");
 });
