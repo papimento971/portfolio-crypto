@@ -12,7 +12,10 @@ import {
   computeProvisionalLevels,
 } from "./engines/holdTrade/levelsEngine.js";
 import { buildPriceConsensus } from "./engines/holdTrade/priceConsensus.js";
-import { buildManagementPlan } from "./engines/holdTrade/managementEngine.js";
+import {
+  buildManagementPlan,
+  manualSlots,
+} from "./engines/holdTrade/managementEngine.js";
 
 const TEST_MODE_ENABLED = true;
 
@@ -186,6 +189,72 @@ export default function App() {
   // Cryptos pour lesquelles Binance a un symbole identique mais un prix
   // très différent (sans doute une autre crypto) : Binance est ignoré.
   const binanceBlockedRef = useRef({});
+
+  // Touche Auto / Manuel des niveaux (provisoire, en attendant le
+  // moteur intelligent). Par position : { enabled, hold: {sells, reloads},
+  // trade: {sells, reloads} }. Enregistré dans Supabase (colonne
+  // manual_levels de portfolios) avec une copie de secours ici.
+  const [manualLevels, setManualLevels] = useState(() => {
+    try {
+      const saved = JSON.parse(
+        localStorage.getItem("portfolio-manual-levels") || "{}"
+      );
+      return saved && typeof saved === "object" ? saved : {};
+    } catch (error) {
+      return {};
+    }
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        "portfolio-manual-levels",
+        JSON.stringify(manualLevels)
+      );
+    } catch (error) {
+      // Mémoire du navigateur indisponible
+    }
+  }, [manualLevels]);
+
+  // Même chose pour DexScreener (adresse de jeton douteuse ou petite
+  // réserve d'échange au prix faux) : ignoré pour la journée.
+  const dexBlockedRef = useRef({});
+
+  // Contrôle d'identité : plusieurs fiches CoinGecko peuvent porter le
+  // même nom (ex. deux « iShares Silver Trust xStock »). Quand une crypto
+  // n'a qu'une seule source, l'appli vérifie qu'elle suit la bonne fiche
+  // et retient ici le bon identifiant (identifiant enregistré -> bon
+  // identifiant). L'historique des achats dans Supabase n'est pas touché.
+  const [priceIdOverrides, setPriceIdOverrides] = useState(() => {
+    try {
+      const saved = JSON.parse(
+        localStorage.getItem("portfolio-price-identity") || "{}"
+      );
+      return saved && typeof saved === "object" ? saved : {};
+    } catch (error) {
+      return {};
+    }
+  });
+  const priceIdOverridesRef = useRef(priceIdOverrides);
+  priceIdOverridesRef.current = priceIdOverrides;
+
+  // Contrôles déjà lancés pendant cette ouverture de l'appli
+  const identityCheckedRef = useRef({});
+
+  // Positions dont l'identifiant vient de changer : on oublie l'ancien
+  // (faux) prix au lieu de le comparer au nouveau.
+  const identitySwitchedRef = useRef({});
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        "portfolio-price-identity",
+        JSON.stringify(priceIdOverrides)
+      );
+    } catch (error) {
+      // Mémoire du navigateur indisponible : le contrôle sera refait
+    }
+  }, [priceIdOverrides]);
 
     const strategyAlertLifecycle = useRef(null);
 
@@ -388,6 +457,8 @@ export default function App() {
             asset.id,
             {
               id: asset.id,
+              // Bon identifiant trouvé par le contrôle d'identité
+              priceId: priceIdOverrides[asset.id]?.id || "",
               symbol: asset.symbol || "",
               network: asset.network || "",
               contract: asset.contractAddress || "",
@@ -422,7 +493,9 @@ export default function App() {
       // Jusqu'à 5 ans et demi d'historique (selon la source) : il faut
       // voir loin pour trouver les niveaux majeurs du marché.
       const params = new URLSearchParams({ days: "2000" });
-      if (request.id) params.set("id", request.id);
+      if (request.priceId || request.id) {
+        params.set("id", request.priceId || request.id);
+      }
       if (request.symbol) params.set("symbol", request.symbol);
       if (request.network) params.set("network", request.network);
       if (request.contract) params.set("contract", request.contract);
@@ -735,6 +808,11 @@ export default function App() {
       const strategyKey = String(asset.dbId);
       const auto = autoLevelsByAsset[strategyKey];
 
+      // Niveaux saisis à la main : pas de recalage automatique
+      if (manualLevels[strategyKey]?.enabled) {
+        return;
+      }
+
       if (
         !auto ||
         auto.status !== "ok" ||
@@ -885,7 +963,7 @@ export default function App() {
         ...previousAlerts,
       ]);
     }
-  }, [assets, autoLevelsByAsset, levelRecalibrations]);
+  }, [assets, autoLevelsByAsset, levelRecalibrations, manualLevels]);
 
   useEffect(() => {
     if (assets.length === 0) {
@@ -921,7 +999,37 @@ export default function App() {
 
     assets.forEach((asset) => {
       const strategyKey = String(asset.dbId);
-      const auto = autoLevelsByAsset[strategyKey];
+      let auto = autoLevelsByAsset[strategyKey];
+
+      // Mode Manuel : les alertes suivent les prix saisis à la main
+      const manualEntry = manualLevels[strategyKey];
+      if (manualEntry?.enabled && auto && auto.status === "ok") {
+        const manualMode =
+          strategyModes[strategyKey] === "trade" ? "trade" : "hold";
+        const typed = manualEntry[manualMode] || {};
+        const livePrice = Number(asset.currentPrice);
+        const sellLabels = ["premier", "deuxième", "troisième"];
+        const buyLabels = ["moyen", "bon", "meilleur"];
+
+        auto = {
+          ...auto,
+          provisional: false,
+          sellLevels: (typed.sells || [])
+            .map((value, index) => ({
+              price: Number(value),
+              label: sellLabels[index] || "troisième",
+              reached: Number(value) > 0 && livePrice >= Number(value),
+            }))
+            .filter((level) => level.price > 0),
+          buyLevels: (typed.reloads || [])
+            .map((value, index) => ({
+              price: Number(value),
+              label: buyLabels[index] || "meilleur",
+              reached: Number(value) > 0 && livePrice <= Number(value),
+            }))
+            .filter((level) => level.price > 0),
+        };
+      }
 
       // Pas de calcul, prix suspect ou prix non vérifié : aucune alerte
       if (
@@ -1070,7 +1178,7 @@ export default function App() {
         });
       });
     });
-  }, [assets, autoLevelsByAsset]);
+  }, [assets, autoLevelsByAsset, manualLevels, strategyModes]);
 
   function openStrategyLevelsEditor(asset) {
     const strategyKey = String(asset.dbId);
@@ -1480,6 +1588,83 @@ export default function App() {
     }
   }
 
+  // Touche Auto / Manuel : enregistre les niveaux manuels d'une position
+  async function saveManualLevels(asset, nextEntry) {
+    const strategyKey = String(asset.dbId);
+
+    setManualLevels((previous) => ({
+      ...previous,
+      [strategyKey]: nextEntry,
+    }));
+
+    const { error } = await supabase
+      .from("portfolios")
+      .update({ manual_levels: nextEntry })
+      .eq("id", asset.dbId);
+
+    if (error) {
+      console.error("Erreur enregistrement niveaux manuels :", error);
+      setMessage(
+        "Niveaux manuels gardés sur cet appareil seulement (colonne manual_levels absente dans Supabase ?)."
+      );
+    }
+  }
+
+  // Passe une position en Auto ou en Manuel. Au premier passage en
+  // Manuel, les cases sont pré-remplies avec les prix automatiques.
+  function switchLevelsMode(asset, mode, autoPlan, nextEnabled) {
+    const strategyKey = String(asset.dbId);
+    const current = manualLevels[strategyKey] || {};
+    const slots = manualSlots(mode);
+    const roundPrice = (price) =>
+      Number(price) > 0 ? Number(Number(price).toPrecision(5)) : null;
+
+    const next = { ...current, enabled: nextEnabled };
+
+    if (nextEnabled && !current[mode]) {
+      next[mode] = {
+        sells: Array.from({ length: slots.sells }, (_, i) =>
+          roundPrice(autoPlan?.sells?.[i]?.price)
+        ),
+        reloads: Array.from({ length: slots.reloads }, (_, i) =>
+          roundPrice(autoPlan?.reloads?.[i]?.price)
+        ),
+      };
+    }
+
+    saveManualLevels(asset, next);
+  }
+
+  // Un prix tapé dans une case du mode Manuel
+  function updateManualPrice(asset, mode, kind, index, rawValue) {
+    const strategyKey = String(asset.dbId);
+    const current = manualLevels[strategyKey] || { enabled: true };
+    const slots = manualSlots(mode);
+    const typed = current[mode] || {
+      sells: Array(slots.sells).fill(null),
+      reloads: Array(slots.reloads).fill(null),
+    };
+    const parsed = Number(
+      String(rawValue || "")
+        .replace(/\s/g, "")
+        .replace(/[$US]/g, "")
+        .replace(",", ".")
+    );
+    const value = Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+    const list = [...(typed[kind] || [])];
+
+    if ((list[index] ?? null) === value) {
+      return;
+    }
+
+    list[index] = value;
+
+    saveManualLevels(asset, {
+      ...current,
+      [mode]: { ...typed, [kind]: list },
+    });
+  }
+
   const [investedCapitalUSD, setInvestedCapitalUSD] =
     useState(0);
     const [isDashboardReady, setIsDashboardReady] =
@@ -1690,6 +1875,22 @@ export default function App() {
     });
 
     setStrategyModes(syncedModes);
+
+    // Niveaux manuels : Supabase d'abord, sinon la copie de secours
+    setManualLevels((previous) => {
+      const next = { ...previous };
+      (data || []).forEach((item) => {
+        if (
+          item.manual_levels &&
+          typeof item.manual_levels === "object" &&
+          !Array.isArray(item.manual_levels)
+        ) {
+          next[String(item.id)] = item.manual_levels;
+        }
+      });
+      return next;
+    });
+
     setStrategyLevels(syncedHoldLevels);
     setTraderLevels(syncedTraderLevels);
 
@@ -2269,12 +2470,75 @@ export default function App() {
     ? result.data
     : [];
 }
+    // Identifiant à utiliser pour le prix : le bon, si le contrôle
+    // d'identité en a trouvé un autre que celui enregistré.
+    const priceIdOf = (asset) =>
+      String(
+        priceIdOverridesRef.current[asset.id]?.id || asset.id || ""
+      )
+        .trim()
+        .toLowerCase();
+
+    // Contrôle d'identité (une fois par ouverture de l'appli et par
+    // crypto) : si une autre fiche du même nom a le vrai prix, on la
+    // retient et on relance tout de suite la lecture des prix.
+    async function runIdentityCheck(asset, symbol) {
+      const currentId = priceIdOf(asset);
+
+      try {
+        const params = new URLSearchParams({
+          symbol,
+          current: currentId,
+        });
+        const response = await fetch(`/api/identity?${params}`);
+
+        if (!response.ok) {
+          console.warn(
+            `Contrôle d'identité impossible pour ${asset.id} (${response.status})`
+          );
+          return;
+        }
+
+        const result = await response.json();
+
+        console.log(`Contrôle d'identité ${asset.id} :`, result);
+
+        if (
+          result?.decision === "remplacer" &&
+          result.id &&
+          result.id !== currentId &&
+          !isCancelled
+        ) {
+          console.warn(
+            `${asset.id} : mauvais jeton suivi, remplacé par ${result.id} (${result.reason})`
+          );
+
+          priceIdOverridesRef.current = {
+            ...priceIdOverridesRef.current,
+            [asset.id]: {
+              id: result.id,
+              reason: result.reason,
+              checkedAt: new Date().toISOString(),
+            },
+          };
+          setPriceIdOverrides(priceIdOverridesRef.current);
+          identitySwitchedRef.current[String(asset.dbId)] = true;
+
+          // On force une nouvelle lecture CoinGecko avec le bon identifiant
+          coinGeckoCacheRef.current = { ids: "", fetchedAt: 0, data: [] };
+          fetchPricesAndMetadata();
+        }
+      } catch (error) {
+        console.warn(`Contrôle d'identité impossible pour ${asset.id} :`, error);
+      }
+    }
+
     async function fetchPricesAndMetadata() {
       try {
      
  
         const uniqueIds = [
-          ...new Set(assets.map((asset) => asset.id)),
+          ...new Set(assets.map((asset) => priceIdOf(asset))),
         ]
           .filter(Boolean)
           .join(",");
@@ -2472,7 +2736,7 @@ console.log(
         const updatedAssets = await Promise.all(
           assets.map(async (asset) => {
         
-const coinData = coinMap.get(String(asset.id || "").trim().toLowerCase());
+const coinData = coinMap.get(priceIdOf(asset));
    
             
 
@@ -2607,7 +2871,15 @@ const coinLoreCoin =
                       (pair) =>
                         pair?.chainId ===
                           dexChainId &&
-                        Number(pair?.priceUsd) > 0
+                        Number(pair?.priceUsd) > 0 &&
+                        // Le prix d'une paire est celui de son 1er jeton.
+                        // Si notre jeton est le 2e de la paire, ce prix
+                        // est celui de l'AUTRE jeton : on l'ignore.
+                        String(pair?.baseToken?.address || "").toLowerCase() ===
+                          String(asset.contractAddress).toLowerCase() &&
+                        // Une réserve d'échange minuscule peut afficher
+                        // n'importe quel prix
+                        Number(pair?.liquidity?.usd || 0) >= 10000
                     )
                     .sort(
                       (a, b) =>
@@ -2619,7 +2891,40 @@ const coinLoreCoin =
                         )
                     )[0];
 
-                  if (bestPair) {
+                  const dexGuardKey = String(asset.dbId);
+                  const todayKeyForDex = new Date()
+                    .toISOString()
+                    .slice(0, 10);
+
+                  if (
+                    dexBlockedRef.current[dexGuardKey] &&
+                    dexBlockedRef.current[dexGuardKey] !== todayKeyForDex
+                  ) {
+                    delete dexBlockedRef.current[dexGuardKey];
+                  }
+
+                  // Contrôle : avec un CoinGecko tout frais, un écart de
+                  // plus de 30 % veut dire que DexScreener ne parle pas du
+                  // bon jeton (ou d'une réserve d'échange au prix faux).
+                  if (
+                    bestPair &&
+                    coinGeckoFresh &&
+                    Number(coinData?.currentPrice) > 0 &&
+                    Math.abs(
+                      Number(bestPair.priceUsd) - coinData.currentPrice
+                    ) /
+                      coinData.currentPrice >
+                      0.3
+                  ) {
+                    dexBlockedRef.current[dexGuardKey] = todayKeyForDex;
+                    console.warn(
+                      `DexScreener ignoré pour ${asset.id} : ${Number(
+                        bestPair.priceUsd
+                      )} $ contre ${coinData.currentPrice} $ sur CoinGecko (adresse du jeton à vérifier).`
+                    );
+                  }
+
+                  if (bestPair && !dexBlockedRef.current[dexGuardKey]) {
                     candidates.push({
                       source: "DexScreener",
                       price: Number(bestPair.priceUsd),
@@ -2707,10 +3012,22 @@ const coinLoreCoin =
 
             const guardKey = String(asset.dbId);
 
+            // Identifiant tout juste corrigé : l'ancien prix était faux,
+            // on ne s'en sert pas comme référence.
+            const identityJustSwitched = Boolean(
+              identitySwitchedRef.current[guardKey]
+            );
+
+            if (identityJustSwitched) {
+              delete identitySwitchedRef.current[guardKey];
+              delete priceGuardRef.current[guardKey];
+            }
+
             const consensus = buildPriceConsensus({
               candidates,
-              previous:
-                priceGuardRef.current[guardKey] ||
+              previous: identityJustSwitched
+                ? null
+                : priceGuardRef.current[guardKey] ||
                 (Number(asset.currentPrice) > 0
                   ? {
                       confirmedPrice: Number(
@@ -2723,10 +3040,24 @@ const coinLoreCoin =
             priceGuardRef.current[guardKey] =
               consensus.state;
 
+            // Une seule source (ou des sources en désaccord) : on vérifie
+            // que la crypto suit bien le bon jeton.
+            if (
+              (consensus.status === "source unique" ||
+                consensus.status === "désaccord") &&
+              assetSymbol &&
+              !identityCheckedRef.current[asset.id]
+            ) {
+              identityCheckedRef.current[asset.id] = true;
+              runIdentityCheck(asset, assetSymbol);
+            }
+
             if (consensus.rejected.length > 0) {
               console.warn(
                 `Prix écarté(s) pour ${asset.id} :`,
-                consensus.rejected
+                JSON.stringify(consensus.rejected),
+                "| sources :",
+                JSON.stringify(candidates)
               );
             }
 
@@ -5279,13 +5610,32 @@ const usdcReserveDetails = useMemo(() => {
                             ? "trade"
                             : "hold";
 
-                        const plan = buildManagementPlan({
+                        const autoPlan = buildManagementPlan({
                           mode,
                           quantity: asset.quantity,
                           averagePrice: asset.buyPrice,
                           currentPrice: asset.currentPrice,
                           levels: auto,
                         });
+
+                        // Touche Auto / Manuel
+                        const manualEntry =
+                          manualLevels[String(asset.dbId)];
+                        const isManual = Boolean(manualEntry?.enabled);
+                        const manualPlan = isManual
+                          ? buildManagementPlan({
+                              mode,
+                              quantity: asset.quantity,
+                              averagePrice: asset.buyPrice,
+                              currentPrice: asset.currentPrice,
+                              levels: auto,
+                              manualPrices: manualEntry?.[mode] || {
+                                sells: [],
+                                reloads: [],
+                              },
+                            })
+                          : null;
+                        const plan = manualPlan || autoPlan;
 
                         // Encart de tendance : mini graphique + flèche + mot,
                         // tout dans la couleur de la tendance
@@ -5365,7 +5715,51 @@ const usdcReserveDetails = useMemo(() => {
                             maximumFractionDigits: 0,
                           })} USDC`;
 
-                        const levelRow = (level, sign, color, key) => (
+                        // Case de saisie d'un prix (mode Manuel)
+                        const priceInput = (level, kind, index) => (
+                          <span style={{ whiteSpace: "nowrap" }}>
+                            <input
+                              key={`${asset.dbId}-${mode}-${kind}-${index}-${level.price ?? ""}`}
+                              type="text"
+                              inputMode="decimal"
+                              defaultValue={
+                                level.price === null
+                                  ? ""
+                                  : String(level.price).replace(".", ",")
+                              }
+                              placeholder="prix"
+                              aria-label="Prix du niveau"
+                              onBlur={(event) =>
+                                updateManualPrice(
+                                  asset,
+                                  mode,
+                                  kind,
+                                  index,
+                                  event.target.value
+                                )
+                              }
+                              onKeyDown={(event) => {
+                                if (event.key === "Enter") {
+                                  event.currentTarget.blur();
+                                }
+                              }}
+                              style={{
+                                width: 76,
+                                height: 26,
+                                background: "#0a0f0d",
+                                border: "1px solid #3a4a43",
+                                borderRadius: 6,
+                                color: "#ffffff",
+                                fontSize: 13,
+                                textAlign: "right",
+                                padding: "0 6px",
+                              }}
+                            />{" "}
+                            <span style={{ color: "#8a9a93", fontSize: 12 }}>$US</span>
+                          </span>
+                        );
+
+                        const levelRow = (level, sign, color, key, kind, index) => (
                           <div
                             key={key}
                             style={{
@@ -5378,9 +5772,13 @@ const usdcReserveDetails = useMemo(() => {
                               color: "#e6ece9",
                             }}
                           >
-                            <span style={{ whiteSpace: "nowrap" }}>
-                              {formatUSD(level.price, true)}
-                            </span>
+                            {isManual ? (
+                              priceInput(level, kind, index)
+                            ) : (
+                              <span style={{ whiteSpace: "nowrap" }}>
+                                {formatUSD(level.price, true)}
+                              </span>
+                            )}
                             <span style={{ color, fontWeight: 700 }}>
                               {sign}
                               {level.sharePercent} %
@@ -5388,7 +5786,9 @@ const usdcReserveDetails = useMemo(() => {
                             <span style={{ textAlign: "right", whiteSpace: "nowrap" }}>
                               <strong>{tokensText(level.tokens)}</strong>{" "}
                               <span style={{ color: "#8a9a93", fontSize: 12 }}>
-                                {usdcText(roundTokens(level.tokens) * level.price)}
+                                {level.price === null
+                                  ? ""
+                                  : usdcText(roundTokens(level.tokens) * level.price)}
                               </span>
                             </span>
                           </div>
@@ -5415,6 +5815,57 @@ const usdcReserveDetails = useMemo(() => {
                                 trendPill(auto.trendLong, auto.sparkLong, "Long terme")}
                             </div>
 
+                            {/* Petite touche Auto / Manuel (provisoire) */}
+                            <div
+                              style={{
+                                display: "flex",
+                                justifyContent: "flex-end",
+                                alignItems: "center",
+                                gap: 6,
+                                marginTop: 8,
+                              }}
+                            >
+                              <span style={{ color: "#8a9a93", fontSize: 11 }}>
+                                Niveaux
+                              </span>
+                              <div
+                                style={{
+                                  display: "inline-flex",
+                                  border: "1px solid #2c3a34",
+                                  borderRadius: 6,
+                                  overflow: "hidden",
+                                  fontSize: 11,
+                                }}
+                              >
+                                {[
+                                  ["Auto", false],
+                                  ["Manuel", true],
+                                ].map(([label, value]) => (
+                                  <button
+                                    key={label}
+                                    type="button"
+                                    onClick={() =>
+                                      isManual !== value &&
+                                      switchLevelsMode(asset, mode, autoPlan, value)
+                                    }
+                                    style={{
+                                      padding: "2px 8px",
+                                      border: "none",
+                                      cursor: "pointer",
+                                      fontSize: 11,
+                                      fontWeight: 700,
+                                      background:
+                                        isManual === value ? "#c9a227" : "transparent",
+                                      color:
+                                        isManual === value ? "#1d1603" : "#8a978f",
+                                    }}
+                                  >
+                                    {label}
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+
                             <div
                               style={{
                                 background: "#1e1214",
@@ -5427,10 +5878,11 @@ const usdcReserveDetails = useMemo(() => {
                               {plan.sells.length === 0 ? (
                                 <div style={styles.autoLevelsNote}>—</div>
                               ) : (
-                                [...plan.sells]
+                                plan.sells
+                                  .map((level, i) => ({ level, i }))
                                   .reverse()
-                                  .map((level, i) =>
-                                    levelRow(level, "−", "#fb7185", `sell-${i}`)
+                                  .map(({ level, i }) =>
+                                    levelRow(level, "−", "#fb7185", `sell-${i}`, "sells", i)
                                   )
                               )}
                             </div>
@@ -5450,7 +5902,7 @@ const usdcReserveDetails = useMemo(() => {
                                 </div>
                               ) : (
                                 plan.reloads.map((level, i) =>
-                                  levelRow(level, "+", "#4ade80", `reload-${i}`)
+                                  levelRow(level, "+", "#4ade80", `reload-${i}`, "reloads", i)
                                 )
                               )}
                             </div>

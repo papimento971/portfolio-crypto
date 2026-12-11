@@ -13,6 +13,10 @@
 //   proche (si elle existe), jamais à moins de +10 % du prix moyen.
 // - Rechargements uniquement sous le prix actuel, sur de vrais supports
 //   (venus de levelsEngine), espacés d'au moins 7 %.
+// - Mode Manuel (10 décembre 2026) : Pascal saisit lui-même les PRIX
+//   (manualPrices). Le % et le nombre de tokens suivent exactement les
+//   mêmes règles que ci-dessus. Un prix manuel est gardé tel quel.
+//   Touche provisoire, en attendant le moteur de calcul intelligent.
 
 const PLANS = {
   hold: {
@@ -83,6 +87,7 @@ export function buildManagementPlan({
   averagePrice,
   currentPrice,
   levels,
+  manualPrices = null,
 }) {
   const plan = PLANS[mode === "trade" ? "trade" : "hold"];
   const qty = Number(quantity);
@@ -101,6 +106,10 @@ export function buildManagementPlan({
     ...validPrices(levels?.buyLevels),
     ...validPrices(levels?.majorLevels?.below),
   ];
+
+  if (manualPrices) {
+    return buildManualPlan(plan, mode, qty, manualPrices);
+  }
 
   const floor = pru * (1 + MIN_SELL_GAIN);
   let previous = 0;
@@ -142,4 +151,47 @@ export function buildManagementPlan({
   });
 
   return { mode: mode === "trade" ? "trade" : "hold", sells, reloads };
+}
+
+// Nombre de prix à saisir en mode Manuel, selon le mode
+export function manualSlots(mode) {
+  const plan = PLANS[mode === "trade" ? "trade" : "hold"];
+  return { sells: plan.sells.length, reloads: plan.reloads.length };
+}
+
+function cleanPrice(value) {
+  const price = Number(value);
+  return Number.isFinite(price) && price > 0 ? price : null;
+}
+
+// Plan manuel : les prix viennent de Pascal, le reste des règles.
+function buildManualPlan(plan, mode, qty, manualPrices) {
+  const sells = plan.sells
+    .map((step, index) => {
+      const price = cleanPrice(manualPrices?.sells?.[index]);
+      const tokens = qty * step.share;
+      // Case vide : on garde la ligne (prix null) pour afficher la case
+      return {
+        price,
+        sharePercent: Math.round(step.share * 100),
+        tokens,
+        usdc: price === null ? 0 : tokens * price,
+        manual: true,
+      };
+    });
+
+  const reloads = plan.reloads
+    .map((share, index) => {
+      const price = cleanPrice(manualPrices?.reloads?.[index]);
+      const tokens = qty * share;
+      return {
+        price,
+        sharePercent: Math.round(share * 100),
+        tokens,
+        usdc: price === null ? 0 : tokens * price,
+        manual: true,
+      };
+    });
+
+  return { mode: mode === "trade" ? "trade" : "hold", sells, reloads, manual: true };
 }

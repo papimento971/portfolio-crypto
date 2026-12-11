@@ -5,6 +5,10 @@ import {
   getDailyHistory,
   readHistoryQuery,
 } from "./api/_historySources.js";
+import {
+  findTokenIdentity,
+  readIdentityQuery,
+} from "./api/_identity.js";
 
 dotenv.config();
 
@@ -107,6 +111,33 @@ app.get("/api/history", async (req, res) => {
 
     res.status(500).json({
       error: "Erreur interne du proxy historique",
+    });
+  }
+});
+
+// Même adresse que sur Vercel : /api/identity?symbol=...&current=...
+// Contrôle d'identité : vérifie que la crypto suit le bon jeton
+// (plusieurs fiches CoinGecko peuvent porter le même nom).
+app.get("/api/identity", async (req, res) => {
+  try {
+    const query = readIdentityQuery(req.query);
+
+    if (!query.symbol) {
+      return res.status(400).json({
+        error: "Paramètre symbol manquant",
+      });
+    }
+
+    const result = await findTokenIdentity(query, {
+      coinGeckoApiKey: getApiKey(),
+    });
+
+    res.status(200).json(result);
+  } catch (error) {
+    console.error("Erreur contrôle d'identité:", error);
+
+    res.status(500).json({
+      error: "Erreur interne du contrôle d'identité",
     });
   }
 });
