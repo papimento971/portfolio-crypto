@@ -17,6 +17,61 @@ import {
   manualSlots,
 } from "./engines/holdTrade/managementEngine.js";
 
+// Les 4 gestions de la carte (visibles en mode Auto). Chacune utilise
+// pour l'instant un des deux calculs existants : Conserver (hold) ou
+// Trader (trade).
+const GESTIONS = [
+  { id: "increase", label: "Augmenter la quantité", mode: "hold", icon: "stack" },
+  { id: "quick", label: "Prendre des bénéfices rapides", mode: "trade", icon: "bolt" },
+  { id: "secure", label: "Sécuriser des bénéfices à long terme", mode: "hold", icon: "shield" },
+  { id: "exit", label: "Optimiser ma sortie", mode: "hold", icon: "exit" },
+];
+
+function GestionIcon({ kind, color }) {
+  const common = {
+    width: 17,
+    height: 17,
+    viewBox: "0 0 24 24",
+    fill: "none",
+    stroke: color,
+    strokeWidth: 2,
+    strokeLinecap: "round",
+    strokeLinejoin: "round",
+    "aria-hidden": "true",
+    style: { flexShrink: 0 },
+  };
+  if (kind === "stack") {
+    return (
+      <svg {...common}>
+        <path d="M12 4 4 8l8 4 8-4-8-4z" />
+        <path d="m4 12 8 4 8-4" />
+        <path d="m4 16 8 4 8-4" />
+      </svg>
+    );
+  }
+  if (kind === "bolt") {
+    return (
+      <svg {...common}>
+        <path d="M13 3v7h6l-8 11v-7H5l8-11" />
+      </svg>
+    );
+  }
+  if (kind === "shield") {
+    return (
+      <svg {...common}>
+        <path d="M12 3a12 12 0 0 0 8.5 3A12 12 0 0 1 12 21 12 12 0 0 1 3.5 6 12 12 0 0 0 12 3" />
+        <path d="m9 12 2 2 4-4" />
+      </svg>
+    );
+  }
+  return (
+    <svg {...common}>
+      <path d="M14 8V6a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h7a2 2 0 0 0 2-2v-2" />
+      <path d="M9 12h12l-3-3m0 6 3-3" />
+    </svg>
+  );
+}
+
 const TEST_MODE_ENABLED = true;
 
 export default function App() {
@@ -1633,6 +1688,27 @@ export default function App() {
     }
 
     saveManualLevels(asset, next);
+  }
+
+  // Gestion choisie sur la carte (une des 4). Si rien n'a encore été
+  // choisi : déduite de l'ancien mode (Trader = bénéfices rapides,
+  // Conserver = sécuriser à long terme).
+  function currentGestion(asset) {
+    const strategyKey = String(asset.dbId);
+    const saved = manualLevels[strategyKey]?.gestion;
+    if (GESTIONS.some((gestion) => gestion.id === saved)) {
+      return saved;
+    }
+    return strategyModes[strategyKey] === "trade" ? "quick" : "secure";
+  }
+
+  // Clic sur une des 4 gestions : on la garde (Supabase + appareil)
+  // et on règle le calcul correspondant (Conserver ou Trader).
+  function switchGestion(asset, gestion) {
+    const strategyKey = String(asset.dbId);
+    const current = manualLevels[strategyKey] || {};
+    saveManualLevels(asset, { ...current, gestion: gestion.id });
+    switchStrategyMode(asset, gestion.mode);
   }
 
   // Un prix tapé dans une case du mode Manuel
@@ -5385,81 +5461,26 @@ const usdcReserveDetails = useMemo(() => {
                         )}
 
                         <div style={{ minWidth: 0 }}>
-                          <div
+                          <h3
                             style={{
-                              display: "flex",
-                              alignItems: "baseline",
-                              gap: 6,
-                              minWidth: 0,
+                              ...styles.compactTitle,
+                              fontSize: 22,
+                              lineHeight: 1.1,
                             }}
+                            className="ld-compact-title"
                           >
-                            <h3
-                              style={{
-                                ...styles.compactTitle,
-                                fontSize: 20,
-                                flexShrink: 0,
-                              }}
-                              className="ld-compact-title"
-                            >
-                              {asset.symbol || asset.id}
-                            </h3>
-                            <span
-                              style={{
-                                ...styles.compactName,
-                                marginTop: 0,
-                                fontSize: 12,
-                              }}
-                              className="ld-compact-name"
-                            >
-                              {asset.name}
-                            </span>
-                          </div>
-                          {(() => {
-                            const currentMode =
-                              strategyModes[String(asset.dbId)] === "trade"
-                                ? "trade"
-                                : "hold";
-                            const modeButton = (value, label, activeStyle) => (
-                              <button
-                                type="button"
-                                onClick={() => switchStrategyMode(asset, value)}
-                                style={{
-                                  border: "none",
-                                  borderRadius: 5,
-                                  padding: "3px 9px",
-                                  fontSize: 11,
-                                  fontWeight: 700,
-                                  cursor: "pointer",
-                                  background: "transparent",
-                                  color: "#8a9a93",
-                                  ...(currentMode === value ? activeStyle : {}),
-                                }}
-                              >
-                                {label}
-                              </button>
-                            );
-                            return (
-                              <div
-                                style={{
-                                  display: "inline-flex",
-                                  marginTop: 5,
-                                  padding: 2,
-                                  borderRadius: 7,
-                                  background: "#121c18",
-                                  border: "1px solid #1f2d27",
-                                }}
-                              >
-                                {modeButton("hold", "Conserver", {
-                                  background: "#1e3a5f",
-                                  color: "#bcd6f5",
-                                })}
-                                {modeButton("trade", "Trader", {
-                                  background: "#4a3510",
-                                  color: "#f2cf86",
-                                })}
-                              </div>
-                            );
-                          })()}
+                            {asset.symbol || asset.id}
+                          </h3>
+                          <span
+                            style={{
+                              ...styles.compactName,
+                              marginTop: 3,
+                              fontSize: 12,
+                            }}
+                            className="ld-compact-name"
+                          >
+                            {asset.name}
+                          </span>
                         </div>
                       </div>
 
@@ -5520,7 +5541,7 @@ const usdcReserveDetails = useMemo(() => {
                       </div>
                     </div>
 
-                    {/* ---- Chiffres sur 2 colonnes ---- */}
+                    {/* ---- Chiffres sur 2 colonnes : Quantité / Investi, puis Prix moyen / Valeur ---- */}
                     <div
                       style={styles.compactStats}
                       className="ld-compact-stats"
@@ -5537,11 +5558,11 @@ const usdcReserveDetails = useMemo(() => {
                               : 6
                           ),
                         ],
+                        ["Investi", formatUSD(investedValue)],
                         [
                           "Prix moyen",
                           formatUSD(asset.buyPrice, true),
                         ],
-                        ["Investi", formatUSD(investedValue)],
                         ["Valeur", formatUSD(currentValue)],
                       ].map(([label, value]) => (
                         <div
@@ -5558,31 +5579,52 @@ const usdcReserveDetails = useMemo(() => {
                       ))}
                     </div>
 
-                    {/* ---- Résultat : montant et % sur une ligne ---- */}
+                    {/* ---- Résultat : % aligné sur la colonne de gauche, montant à droite ---- */}
                     <div
                       style={{
                         ...styles.compactResultBox,
                         ...(profit >= 0
                           ? styles.compactResultUp
                           : styles.compactResultDown),
-                        display: "flex",
-                        justifyContent: "space-between",
+                        display: "grid",
+                        gridTemplateColumns: "repeat(2, minmax(0, 1fr))",
+                        columnGap: 16,
                         alignItems: "center",
-                        marginTop: 8,
+                        marginTop: 10,
                       }}
                     >
-                      <span style={styles.compactResultLabel}>
-                        Résultat
-                      </span>
+                      <div
+                        style={{
+                          display: "flex",
+                          justifyContent: "space-between",
+                          alignItems: "baseline",
+                          gap: 6,
+                          minWidth: 0,
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        <span style={styles.compactResultLabel}>
+                          Résultat
+                        </span>
+                        <strong
+                          style={{
+                            ...styles.compactResultValue,
+                            color: profit >= 0 ? "#4ade80" : "#fb7185",
+                          }}
+                        >
+                          {performance >= 0 ? "+" : ""}
+                          {performance.toFixed(2).replace(".", ",")} %
+                        </strong>
+                      </div>
                       <strong
                         style={{
                           ...styles.compactResultValue,
                           color: profit >= 0 ? "#4ade80" : "#fb7185",
+                          textAlign: "right",
                         }}
                       >
                         {profit >= 0 ? "+" : ""}
-                        {formatUSD(profit)} · {performance >= 0 ? "+" : ""}
-                        {performance.toFixed(2).replace(".", ",")} %
+                        {formatUSD(profit)}
                       </strong>
                     </div>
                     <div
@@ -5699,113 +5741,165 @@ const usdcReserveDetails = useMemo(() => {
                           );
                         };
 
-                        // Tokens arrondis (entiers dès 1 token ; décimales
-                        // seulement pour les très petites quantités, ex. BTC)
-                        const roundTokens = (tokens) =>
-                          tokens >= 1
-                            ? Math.round(tokens)
-                            : Number(tokens.toPrecision(2));
-                        const tokensText = (tokens) =>
-                          `${formatNumber(roundTokens(tokens), 8)} ${
-                            asset.symbol || ""
-                          }`.trim();
+                        const strategyKey = String(asset.dbId);
+                        const activeGestion = currentGestion(asset);
 
-                        const usdcText = (usdc) =>
-                          `≈ ${Number(usdc || 0).toLocaleString("fr-FR", {
-                            maximumFractionDigits: 0,
-                          })} USDC`;
+                        // Case de prix (même taille en Auto et en Manuel)
+                        const levelBoxStyle = {
+                          flex: 1,
+                          minWidth: 0,
+                          height: 30,
+                          boxSizing: "border-box",
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "center",
+                          padding: "0 6px",
+                          background: "#0a0f0d",
+                          border: "1px solid #2e3a35",
+                          borderRadius: 7,
+                          color: "#f2f4f3",
+                          fontSize: 13,
+                          textAlign: "center",
+                          whiteSpace: "nowrap",
+                          overflow: "hidden",
+                        };
+
+                        // Mode Manuel : pas de % conseillé, seulement des
+                        // pastilles pour se repérer (orange = moyen,
+                        // jaune = bon, vert = meilleur)
+                        const dotColors = ["#f2a04a", "#f0d95a", "#4ade80"];
 
                         // Case de saisie d'un prix (mode Manuel)
                         const priceInput = (level, kind, index) => (
-                          <span style={{ whiteSpace: "nowrap" }}>
-                            <input
-                              key={`${asset.dbId}-${mode}-${kind}-${index}-${level.price ?? ""}`}
-                              type="text"
-                              inputMode="decimal"
-                              defaultValue={
-                                level.price === null
-                                  ? ""
-                                  : String(level.price).replace(".", ",")
+                          <input
+                            key={`${asset.dbId}-${mode}-${kind}-${index}-${level.price ?? ""}`}
+                            type="text"
+                            inputMode="decimal"
+                            defaultValue={
+                              level.price === null
+                                ? ""
+                                : String(level.price).replace(".", ",")
+                            }
+                            placeholder="prix"
+                            aria-label="Prix du niveau"
+                            onBlur={(event) =>
+                              updateManualPrice(
+                                asset,
+                                mode,
+                                kind,
+                                index,
+                                event.target.value
+                              )
+                            }
+                            onKeyDown={(event) => {
+                              if (event.key === "Enter") {
+                                event.currentTarget.blur();
                               }
-                              placeholder="prix"
-                              aria-label="Prix du niveau"
-                              onBlur={(event) =>
-                                updateManualPrice(
-                                  asset,
-                                  mode,
-                                  kind,
-                                  index,
-                                  event.target.value
-                                )
-                              }
-                              onKeyDown={(event) => {
-                                if (event.key === "Enter") {
-                                  event.currentTarget.blur();
-                                }
-                              }}
-                              style={{
-                                width: 76,
-                                height: 26,
-                                background: "#0a0f0d",
-                                border: "1px solid #3a4a43",
-                                borderRadius: 6,
-                                color: "#ffffff",
-                                fontSize: 13,
-                                textAlign: "right",
-                                padding: "0 6px",
-                              }}
-                            />{" "}
-                            <span style={{ color: "#8a9a93", fontSize: 12 }}>$US</span>
-                          </span>
+                            }}
+                            style={{
+                              ...levelBoxStyle,
+                              width: "100%",
+                              outline: "none",
+                            }}
+                          />
                         );
 
-                        const levelRow = (level, sign, color, key, kind, index) => (
+                        const levelRow = (level, sign, color, kind, index) => (
                           <div
-                            key={key}
+                            key={`${kind}-${index}`}
                             style={{
-                              display: "grid",
-                              gridTemplateColumns: "minmax(0, 1fr) 46px auto",
+                              display: "flex",
                               alignItems: "center",
                               gap: 6,
-                              padding: "4px 0",
-                              fontSize: 13,
-                              color: "#e6ece9",
+                              marginTop: 6,
                             }}
                           >
                             {isManual ? (
                               priceInput(level, kind, index)
                             ) : (
-                              <span style={{ whiteSpace: "nowrap" }}>
-                                {formatUSD(level.price, true)}
+                              <span style={levelBoxStyle}>
+                                {level.price === null
+                                  ? "—"
+                                  : formatUSD(level.price, true)}
                               </span>
                             )}
-                            <span style={{ color, fontWeight: 700 }}>
-                              {sign}
-                              {level.sharePercent} %
-                            </span>
-                            <span style={{ textAlign: "right", whiteSpace: "nowrap" }}>
-                              <strong>{tokensText(level.tokens)}</strong>{" "}
-                              <span style={{ color: "#8a9a93", fontSize: 12 }}>
-                                {level.price === null
-                                  ? ""
-                                  : usdcText(roundTokens(level.tokens) * level.price)}
+                            {isManual ? (
+                              <span
+                                aria-hidden="true"
+                                style={{
+                                  width: 40,
+                                  flexShrink: 0,
+                                  display: "flex",
+                                  justifyContent: "flex-end",
+                                }}
+                              >
+                                <span
+                                  style={{
+                                    width: 12,
+                                    height: 12,
+                                    borderRadius: "50%",
+                                    background:
+                                      dotColors[index] || dotColors[0],
+                                  }}
+                                />
                               </span>
-                            </span>
+                            ) : (
+                              <span
+                                style={{
+                                  width: 40,
+                                  flexShrink: 0,
+                                  textAlign: "right",
+                                  color,
+                                  fontSize: 12,
+                                  fontWeight: 700,
+                                  whiteSpace: "nowrap",
+                                }}
+                              >
+                                {sign}
+                                {level.sharePercent} %
+                              </span>
+                            )}
                           </div>
                         );
 
-                        const blockTitle = (text, color) => (
+                        const columnTitle = (text, color) => (
                           <div
                             style={{
+                              textAlign: "center",
                               color,
                               fontSize: 12,
                               fontWeight: 700,
-                              marginBottom: 2,
                             }}
                           >
                             {text}
                           </div>
                         );
+
+                        // Dernière alerte de cette crypto (affichée dans
+                        // l'encart du bas ; remplacée par la suivante)
+                        const cardAlert = activeAlerts.find(
+                          (alert) => alert.strategyKey === strategyKey
+                        );
+
+                        const alertLook = (direction) => {
+                          const dir = String(direction || "");
+                          if (dir === "sell") {
+                            return { title: "VENTE", color: "#fb7185", border: "#7a3036", background: "#241416" };
+                          }
+                          if (dir === "buy") {
+                            return { title: "RACHAT", color: "#4ade80", border: "#2f6b45", background: "#10201a" };
+                          }
+                          if (dir === "recalage") {
+                            return { title: "RECALAGE", color: "#f1c75b", border: "#8a7030", background: "#1f1a0e" };
+                          }
+                          if (dir === "calme") {
+                            return { title: "MARCHÉ CALME", color: "#7fdc8e", border: "#2f6b45", background: "#10201a" };
+                          }
+                          if (dir.startsWith("annuel")) {
+                            return { title: "12 MOIS", color: "#b9b2ff", border: "#4b4680", background: "#16152a" };
+                          }
+                          return { title: "ALERTE", color: "#efd08a", border: "#8a7030", background: "#1f1a0e" };
+                        };
 
                         return (
                           <div>
@@ -5822,7 +5916,7 @@ const usdcReserveDetails = useMemo(() => {
                                 justifyContent: "flex-end",
                                 alignItems: "center",
                                 gap: 6,
-                                marginTop: 8,
+                                marginTop: 10,
                               }}
                             >
                               <span style={{ color: "#8a9a93", fontSize: 11 }}>
@@ -5849,7 +5943,7 @@ const usdcReserveDetails = useMemo(() => {
                                       switchLevelsMode(asset, mode, autoPlan, value)
                                     }
                                     style={{
-                                      padding: "2px 8px",
+                                      padding: "3px 10px",
                                       border: "none",
                                       cursor: "pointer",
                                       fontSize: 11,
@@ -5857,7 +5951,7 @@ const usdcReserveDetails = useMemo(() => {
                                       background:
                                         isManual === value ? "#c9a227" : "transparent",
                                       color:
-                                        isManual === value ? "#1d1603" : "#8a978f",
+                                        isManual === value ? "#1d1603" : "#c9d0cc",
                                     }}
                                   >
                                     {label}
@@ -5866,52 +5960,184 @@ const usdcReserveDetails = useMemo(() => {
                               </div>
                             </div>
 
+                            {/* Les 4 gestions : visibles seulement en Auto */}
+                            {!isManual && (
+                              <div
+                                style={{
+                                  display: "grid",
+                                  gridTemplateColumns: "repeat(2, minmax(0, 1fr))",
+                                  gap: 8,
+                                  marginTop: 10,
+                                }}
+                              >
+                                {GESTIONS.map((gestion) => {
+                                  const isActive = activeGestion === gestion.id;
+                                  return (
+                                    <button
+                                      key={gestion.id}
+                                      type="button"
+                                      onClick={() =>
+                                        !isActive && switchGestion(asset, gestion)
+                                      }
+                                      style={{
+                                        display: "flex",
+                                        alignItems: "center",
+                                        gap: 8,
+                                        minHeight: 46,
+                                        padding: "8px 10px",
+                                        borderRadius: 9,
+                                        border: `1px solid ${
+                                          isActive ? "#c9a227" : "#2e3a35"
+                                        }`,
+                                        background: isActive ? "#2a2310" : "#121a16",
+                                        color: isActive ? "#f5c84a" : "#e6ece9",
+                                        fontSize: 12,
+                                        fontWeight: 700,
+                                        lineHeight: 1.3,
+                                        textAlign: "left",
+                                        cursor: "pointer",
+                                      }}
+                                    >
+                                      <GestionIcon
+                                        kind={gestion.icon}
+                                        color={isActive ? "#f5c84a" : "#9aa69f"}
+                                      />
+                                      <span>{gestion.label}</span>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            )}
+
+                            {/* Paliers : Vente partielle à gauche, Rechargement à droite */}
                             <div
                               style={{
-                                background: "#1e1214",
-                                borderRadius: 10,
-                                padding: "6px 10px",
-                                marginTop: 8,
+                                display: "grid",
+                                gridTemplateColumns: "repeat(2, minmax(0, 1fr))",
+                                columnGap: 12,
+                                marginTop: 12,
                               }}
                             >
-                              {blockTitle("Vente partielle", "#fb7185")}
-                              {plan.sells.length === 0 ? (
-                                <div style={styles.autoLevelsNote}>—</div>
-                              ) : (
-                                plan.sells
-                                  .map((level, i) => ({ level, i }))
-                                  .reverse()
-                                  .map(({ level, i }) =>
-                                    levelRow(level, "−", "#fb7185", `sell-${i}`, "sells", i)
+                              <div style={{ minWidth: 0 }}>
+                                {columnTitle("Vente partielle", "#fb7185")}
+                                {plan.sells.length === 0 ? (
+                                  <div style={{ ...styles.autoLevelsNote, textAlign: "center" }}>
+                                    —
+                                  </div>
+                                ) : (
+                                  plan.sells
+                                    .map((level, i) => ({ level, i }))
+                                    .reverse()
+                                    .map(({ level, i }) =>
+                                      levelRow(level, "−", "#fb7185", "sells", i)
+                                    )
+                                )}
+                              </div>
+                              <div style={{ minWidth: 0 }}>
+                                {columnTitle("Rechargement", "#4ade80")}
+                                {plan.reloads.length === 0 ? (
+                                  <div style={{ ...styles.autoLevelsNote, textAlign: "center" }}>
+                                    Aucun support sous le prix actuel.
+                                  </div>
+                                ) : (
+                                  plan.reloads.map((level, i) =>
+                                    levelRow(level, "+", "#4ade80", "reloads", i)
                                   )
-                              )}
+                                )}
+                              </div>
                             </div>
 
-                            <div
-                              style={{
-                                background: "#10201a",
-                                borderRadius: 10,
-                                padding: "6px 10px",
-                                marginTop: 8,
-                              }}
-                            >
-                              {blockTitle("Rechargement", "#4ade80")}
-                              {plan.reloads.length === 0 ? (
-                                <div style={styles.autoLevelsNote}>
-                                  Aucun support sous le prix actuel pour le moment.
-                                </div>
-                              ) : (
-                                plan.reloads.map((level, i) =>
-                                  levelRow(level, "+", "#4ade80", `reload-${i}`, "reloads", i)
-                                )
-                              )}
-                            </div>
+                            {/* Encart d'alerte : disparaît avec la croix */}
+                            {cardAlert &&
+                              (() => {
+                                const look = alertLook(cardAlert.direction);
+                                return (
+                                  <div
+                                    style={{
+                                      position: "relative",
+                                      marginTop: 12,
+                                      padding: "12px 30px",
+                                      border: `1px solid ${look.border}`,
+                                      borderRadius: 10,
+                                      background: look.background,
+                                      textAlign: "center",
+                                    }}
+                                  >
+                                    <button
+                                      type="button"
+                                      onClick={() => dismissAlert(cardAlert.id)}
+                                      aria-label="Fermer l’alerte"
+                                      title="Fermer l’alerte"
+                                      style={{
+                                        position: "absolute",
+                                        top: 6,
+                                        right: 6,
+                                        width: 26,
+                                        height: 26,
+                                        padding: 0,
+                                        border: "none",
+                                        background: "transparent",
+                                        color: "#b9c2bd",
+                                        fontSize: 18,
+                                        lineHeight: 1,
+                                        cursor: "pointer",
+                                      }}
+                                    >
+                                      ×
+                                    </button>
+                                    <div
+                                      style={{
+                                        color: look.color,
+                                        fontSize: 13,
+                                        fontWeight: 800,
+                                        letterSpacing: 0.5,
+                                      }}
+                                    >
+                                      {look.title}
+                                    </div>
+                                    {Number(cardAlert.targetPrice) > 0 && (
+                                      <div
+                                        style={{
+                                          color: look.color,
+                                          fontSize: 18,
+                                          fontWeight: 800,
+                                          marginTop: 6,
+                                          whiteSpace: "nowrap",
+                                        }}
+                                      >
+                                        {formatUSD(Number(cardAlert.targetPrice), true)}
+                                      </div>
+                                    )}
+                                    <div
+                                      style={{
+                                        color: "#e6ece9",
+                                        fontSize: 12,
+                                        marginTop: 6,
+                                      }}
+                                    >
+                                      {cardAlert.message}
+                                    </div>
+                                    {Number(cardAlert.currentPrice) > 0 && (
+                                      <div
+                                        style={{
+                                          color: "#8a9a93",
+                                          fontSize: 11,
+                                          marginTop: 4,
+                                        }}
+                                      >
+                                        Prix détecté :{" "}
+                                        {formatUSD(Number(cardAlert.currentPrice), true)}
+                                      </div>
+                                    )}
+                                  </div>
+                                );
+                              })()}
 
                             <div
                               style={{
                                 display: "flex",
                                 justifyContent: "space-between",
-                                marginTop: 8,
+                                marginTop: 10,
                                 fontSize: 12,
                                 color: "#8a9a93",
                               }}
@@ -10444,11 +10670,12 @@ strategyChoiceText: {
     alignItems: "center",
     justifyContent: "space-between",
     gap: 10,
+    padding: "4px 0 14px",
   },
 
   compactLogo: {
-    width: 34,
-    height: 34,
+    width: 40,
+    height: 40,
     flexShrink: 0,
     borderRadius: "50%",
     objectFit: "cover",
@@ -10498,8 +10725,9 @@ strategyChoiceText: {
     display: "grid",
     gridTemplateColumns: "repeat(2, minmax(0, 1fr))",
     columnGap: 16,
-    marginTop: 10,
-    paddingTop: 7,
+    rowGap: 4,
+    paddingTop: 12,
+    paddingInline: 11,
     borderTop: "1px solid rgba(78,91,83,.45)",
   },
 
@@ -10514,7 +10742,7 @@ strategyChoiceText: {
 
   compactStatLabel: {
     color: "#8e9891",
-    fontSize: 13,
+    fontSize: 12,
     whiteSpace: "nowrap",
   },
 
@@ -10522,7 +10750,7 @@ strategyChoiceText: {
     color: "#eef3ef",
     fontSize: 13,
     textAlign: "right",
-    overflowWrap: "anywhere",
+    whiteSpace: "nowrap",
   },
 
   compactResultRow: {
@@ -10533,7 +10761,7 @@ strategyChoiceText: {
   },
 
   compactResultBox: {
-    padding: "5px 10px",
+    padding: "9px 10px",
     borderRadius: 8,
     border: "1px solid",
     textAlign: "left",
@@ -10556,14 +10784,13 @@ strategyChoiceText: {
   },
 
   compactResultLabel: {
-    display: "block",
     color: "#8e9891",
-    fontSize: 10,
+    fontSize: 12,
   },
 
   compactResultValue: {
     display: "block",
-    fontSize: 16,
+    fontSize: 15,
     whiteSpace: "nowrap",
   },
 
