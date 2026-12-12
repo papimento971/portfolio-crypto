@@ -5814,6 +5814,22 @@ const usdcReserveDetails = useMemo(() => {
                               marginTop: 6,
                             }}
                           >
+                            {/* Mode Manuel : la pastille est à gauche de sa
+                                case, tout près, pour qu'on voie bien à quelle
+                                case elle appartient */}
+                            {isManual && (
+                              <span
+                                aria-hidden="true"
+                                style={{
+                                  width: 12,
+                                  height: 12,
+                                  flexShrink: 0,
+                                  borderRadius: "50%",
+                                  background:
+                                    dotColors[index] || dotColors[0],
+                                }}
+                              />
+                            )}
                             {isManual ? (
                               priceInput(level, kind, index)
                             ) : (
@@ -5823,27 +5839,7 @@ const usdcReserveDetails = useMemo(() => {
                                   : formatUSD(level.price, true)}
                               </span>
                             )}
-                            {isManual ? (
-                              <span
-                                aria-hidden="true"
-                                style={{
-                                  width: 40,
-                                  flexShrink: 0,
-                                  display: "flex",
-                                  justifyContent: "flex-end",
-                                }}
-                              >
-                                <span
-                                  style={{
-                                    width: 12,
-                                    height: 12,
-                                    borderRadius: "50%",
-                                    background:
-                                      dotColors[index] || dotColors[0],
-                                  }}
-                                />
-                              </span>
-                            ) : (
+                            {isManual ? null : (
                               <span
                                 style={{
                                   width: 40,
@@ -6014,7 +6010,8 @@ const usdcReserveDetails = useMemo(() => {
                               style={{
                                 display: "grid",
                                 gridTemplateColumns: "repeat(2, minmax(0, 1fr))",
-                                columnGap: 12,
+                                // Un peu plus d'espace entre les 2 colonnes en Manuel
+                                columnGap: isManual ? 22 : 12,
                                 marginTop: 12,
                               }}
                             >
